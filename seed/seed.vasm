@@ -14,7 +14,7 @@
 
 (globals symbol-table eval eval-progn apply-interpreted trampoline-code macro-table assq
          quote-symbol if-symbol progn-symbol setq-symbol lambda-symbol function-symbol
-         rest-symbol
+         rest-symbol quasiquote-symbol unquote-symbol unquote-splicing-symbol
          intern string-equal make-string
          read read-char peek-char unread-char skip-whitespace delimiter-p read-list
          read-token read-string read-character token-buffer buffer buffer-position
@@ -121,7 +121,7 @@
   (global-ref read-char) (call 0) (dup) (global-set unread-char) (return-single))
 
 ;;; (delimiter-p code): true for the end of input, white space, parentheses,
-;;; double quotes, single quotes and semicolons.
+;;; double quotes, single quotes, backquotes, commas and semicolons.
 (function delimiter-p (:arguments (1 1))
   (argument-ref 0) (push-fixnum -1) (fixnum-eq) (jump-if-not-nil yes)
   (argument-ref 0) (push-fixnum 32) (fixnum-eq) (jump-if-not-nil yes)
@@ -132,6 +132,8 @@
   (argument-ref 0) (push-fixnum 41) (fixnum-eq) (jump-if-not-nil yes)
   (argument-ref 0) (push-fixnum 34) (fixnum-eq) (jump-if-not-nil yes)
   (argument-ref 0) (push-fixnum 39) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 96) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 44) (fixnum-eq) (jump-if-not-nil yes)
   (argument-ref 0) (push-fixnum 59) (fixnum-eq) (jump-if-not-nil yes)
   (push-nil) (return-single)
   yes
@@ -255,6 +257,18 @@
   (local-ref code) (push-fixnum 39) (fixnum-eq) (jump-if-nil not-quote)
   (global-ref quote-symbol) (global-ref read) (call 0) (push-nil) (cons) (cons) (return-single)
   not-quote
+  ;; Backquote: `x reads as (quasiquote x), ,x as (unquote x) and ,@x as
+  ;; (unquote-splicing x); their meaning is given by a macro of Core.
+  (local-ref code) (push-fixnum 96) (fixnum-eq) (jump-if-nil not-backquote)
+  (global-ref quasiquote-symbol) (global-ref read) (call 0) (push-nil) (cons) (cons) (return-single)
+  not-backquote
+  (local-ref code) (push-fixnum 44) (fixnum-eq) (jump-if-nil not-unquote)
+  (global-ref peek-char) (call 0) (push-fixnum 64) (fixnum-eq) (jump-if-nil plain-unquote)
+  (global-ref read-char) (call 0) (drop)
+  (global-ref unquote-splicing-symbol) (global-ref read) (call 0) (push-nil) (cons) (cons) (return-single)
+  plain-unquote
+  (global-ref unquote-symbol) (global-ref read) (call 0) (push-nil) (cons) (cons) (return-single)
+  not-unquote
   (local-ref code) (push-fixnum 34) (fixnum-eq) (jump-if-nil not-string)
   (global-ref read-string) (call 0) (return-single)
   not-string
@@ -419,6 +433,7 @@
   (global-set macro-table) (argument-ref 0))
 (primitive "%SET-TRAP-HANDLER" 1 (argument-ref 0) (global-set 0) (argument-ref 0))
 (primitive "%END-OF-INPUT-P" 1 (argument-ref 0) (push-unbound) (eq))
+(primitive "%MAKE-FUNCTION" 1 (argument-ref 0) (make-closure 0))
 (primitive "APPLY" 2 (argument-ref 0) (argument-ref 1) (apply-list))
 (primitive "CONS" 2 (argument-ref 0) (argument-ref 1) (cons))
 (primitive "CAR" 1 (argument-ref 0) (car))
@@ -497,6 +512,9 @@
   (global-ref intern) (literal "LAMBDA") (call 1) (global-set lambda-symbol)
   (global-ref intern) (literal "FUNCTION") (call 1) (global-set function-symbol)
   (global-ref intern) (literal "&REST") (call 1) (global-set rest-symbol)
+  (global-ref intern) (literal "QUASIQUOTE") (call 1) (global-set quasiquote-symbol)
+  (global-ref intern) (literal "UNQUOTE") (call 1) (global-set unquote-symbol)
+  (global-ref intern) (literal "UNQUOTE-SPLICING") (call 1) (global-set unquote-splicing-symbol)
   (install-primitives)
   loop
   (global-ref eval) (global-ref read) (call 0)
