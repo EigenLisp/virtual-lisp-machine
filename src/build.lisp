@@ -38,11 +38,15 @@ significant first, as a string whose characters are the octets."
     (list (intern "DATA" (quote #:eigl-description)) (intern "IMAGE-KEY" (quote #:eigl-description))
           :bytes string)))
 
-(defun vlm-machine (&key seed)
-  "Return the expanded machine of the VLM description, with SEED, a vector of
-octets or NIL, built in as the data SEED, and the key of its images."
+(defun vlm-machine (&key seed (os :linux))
+  "Return the expanded machine of the VLM description with the layer of the
+operating system OS, :LINUX, with SEED, a vector of octets or NIL, built in as
+the data SEED, and the key of its images."
   (let* ((pathname (asdf:system-relative-pathname "eigl-vlm" "descriptions/vlm.description"))
-         (description (eigl-metamachine:read-description pathname)))
+         (layer-pathname (asdf:system-relative-pathname
+                          "eigl-vlm" (format nil "descriptions/os-~(~A~).description" os)))
+         (description (eigl-metamachine:read-description pathname))
+         (layer (eigl-metamachine:read-description layer-pathname)))
     (eigl-metamachine:expand-machine
      (eigl-metamachine:parse-description
       (append (list (list* (intern "DESCRIPTION" (quote #:eigl-description))
@@ -51,7 +55,10 @@ octets or NIL, built in as the data SEED, and the key of its images."
                            :word-size (eigl-metamachine:description-word-size description)
                            (eigl-metamachine::description-options description)))
               (eigl-metamachine:description-forms description)
-              (list (%seed-data-form seed) (%key-data-form (%description-key pathname))))))))
+              (eigl-metamachine:description-forms layer)
+              (list (%seed-data-form seed)
+                    (%key-data-form (logxor (%description-key pathname)
+                                            (%description-key layer-pathname)))))))))
 
 (defun host-target ()
   "Return the expanded target of the host: x86-64 Linux, the only target of

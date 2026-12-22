@@ -315,23 +315,51 @@ output and exit status."
                                                   :error-output :string :ignore-error-status t))))))
 (register-test 'test-images)
 
-(defun test-system-calls ()
-  "System calls with computed numbers and marshalled arguments."
-  (check "write(2) through SYSTEM-CALL writes a literal vector of octets"
-         (string= (format nil "hi~%")
-                  (run '((push-fixnum 1) (push-fixnum 1) (literal-octets text 3) (push-fixnum 3)
-                         (system-call 3) (drop) (push-fixnum 0) (halt)
-                         text (:octets "hi" 10)))))
-  (check "fork(2) and wait4(2): the parent reads the exit status of the child"
-         (= 3 (status '((push-fixnum 57) (system-call 0)
-                        (dup) (push-fixnum 0) (fixnum-eq) (jump-if-not-nil child)
-                        (global-set 1) (literal-octets buffer 4) (global-set 2)
-                        (push-fixnum 61) (global-ref 1) (global-ref 2) (push-fixnum 0) (push-fixnum 0)
-                        (system-call 4) (drop)
-                        (global-ref 2) (push-fixnum 1) (raw-ref8) (halt)
-                        child (drop) (push-fixnum 3) (halt)
-                        buffer (:octets "xxxx")))))
-  (check "a failed system call returns a negated error number"
-         (= 9 (status '((push-fixnum 3) (push-fixnum 999) (system-call 1)
-                        (push-fixnum 0) (swap) (fixnum-sub) (halt))))))
-(register-test 'test-system-calls)
+
+(defun test-system-interface ()
+  "The instructions of the system interface, through the layer of Linux."
+  (let ((path (namestring (merge-pathnames "eigl-vlm-test/file.bin" (uiop:temporary-directory)))))
+    (check "a file is written, its status read, and the file deleted"
+           (= 3 (status `((literal-octets path ,(+ (length path) 1)) (dup) (global-set 1)
+                          (push-fixnum 14) (open-file) (global-set 2)
+                          (global-ref 2) (literal-octets text 3) (push-fixnum 0) (push-fixnum 3)
+                          (write-octets) (drop)
+                          (global-ref 2) (close-file) (drop)
+                          (global-ref 1) (literal-octets status 24) (dup) (global-set 3) (file-status) (drop)
+                          (global-ref 1) (delete-file) (drop)
+                          (global-ref 3) (push-fixnum 8) (raw-ref8) (halt)
+                          path (:octets ,path 0)
+                          text (:octets "abc")
+                          status (:octets ,(make-string 24 :initial-element #\x)))))))
+  (check "the monotonic clock is positive"
+         (= 1 (status '((push-fixnum 0) (push-fixnum 1) (clock) (fixnum-lt-s)
+                        (jump-if-nil zero) (push-fixnum 1) (halt) zero (push-fixnum 0) (halt)))))
+  (check "a kernel run without arguments has one argument, its own path"
+         (= 1 (status '((process-argument-count) (halt)))))
+  (check "the host is Linux" (= 0 (status '((host-system) (halt)))))
+  (check "a spawned shell exits with 5, and the parent waits for it"
+         (= 5 (status '(;; The arguments: a simple vector of three paths.
+                        (push-fixnum 31) (push-fixnum 4) (push-fixnum 4) (allocate-object) (global-set 1)
+                        (global-ref 1) (push-fixnum 0) (push-fixnum 3) (object-set) (drop)
+                        (global-ref 1) (push-fixnum 1) (literal-octets sh 8) (object-set) (drop)
+                        (global-ref 1) (push-fixnum 2) (literal-octets c 3) (object-set) (drop)
+                        (global-ref 1) (push-fixnum 3) (literal-octets exit 7) (object-set) (drop)
+                        (push-fixnum 31) (push-fixnum 1) (push-fixnum 1) (allocate-object) (global-set 2)
+                        (global-ref 2) (push-fixnum 0) (push-fixnum 0) (object-set) (drop)
+                        (literal-octets sh 8) (global-ref 1) (global-ref 2)
+                        (push-fixnum -1) (push-fixnum -1) (push-fixnum -1) (spawn)
+                        (wait-process) (halt)
+                        sh (:octets "/bin/sh" 0) c (:octets "-c" 0) exit (:octets "exit 5" 0)))))
+  (check "a pipe is made"
+         (= 0 (status '((literal-octets pair 16) (make-pipe) (halt)
+                        pair (:octets "xxxxxxxxxxxxxxxx")))))
+  (check "an octet sent over a TCP connection to the kernel's own listener arrives"
+         (= 65 (status '((literal-octets local 4) (push-fixnum 0) (push-fixnum 4) (socket-listen) (global-set 1)
+                         (literal-octets local 4) (global-ref 1) (socket-local-port) (socket-connect) (global-set 2)
+                         (global-ref 1) (socket-accept) (global-set 3)
+                         (global-ref 2) (literal-octets a 1) (push-fixnum 0) (push-fixnum 1) (write-octets) (drop)
+                         (global-ref 3) (literal-octets buffer 1) (dup) (global-set 4) (push-fixnum 0) (push-fixnum 1)
+                         (read-octets) (drop)
+                         (global-ref 4) (push-fixnum 0) (raw-ref8) (halt)
+                         local (:octets 127 0 0 1) a (:octets "A") buffer (:octets "x"))))))
+(register-test 'test-system-interface)

@@ -61,7 +61,6 @@
 (data trap-message :bytes "EigenLisp VLM: unhandled trap ")
 (data digits :reserve 32)
 (data image-header :reserve 64)
-(data system-call-arguments :reserve 48)
 (data pointer-arrays :reserve 49152)
 
 ;;; HEAP-STATE: +0 allocation pointer, +8 allocation limit, +16 base of the
@@ -101,6 +100,7 @@
    (set function (constant w64 0))
    ;; With an argument, the kernel starts from the image it names; without,
    ;; from its program.
+   (call os-initialize (entry-stack))
    (if (lt-u w64 (constant w64 1) (load w64 (entry-stack)))
        (call load-image (load w64 (add w64 (entry-stack) (constant w64 16))))
        (call load-program))
@@ -130,7 +130,7 @@
         (length (load w64 (address seed))))
     (if (ne w64 length (constant w64 0))
         (set buffer (add w64 (address seed) (constant w64 8)))
-        (loop (let ((count (system-call 0 (constant w64 0) (add w64 buffer length)
+        (loop (let ((count (call os-read (constant w64 0) (add w64 buffer length)
                                         (constant w64 65536))))
                 (if (le-s w64 count (constant w64 0)) (exit))
                 (set length (add w64 length count)))))
@@ -187,9 +187,9 @@
 ;;; Prints the trap CODE on standard error and exits with status 70.
 (routine fatal ((code w64))
   :action
-  (seq (system-call 1 (constant w64 2) (address trap-message) (constant w64 30))
+  (seq (call os-write (constant w64 2) (address trap-message) (constant w64 30))
        (call print-number code)
-       (system-call 60 (constant w64 70))
+       (call os-exit (constant w64 70))
        (return (constant w64 0))))
 
 (routine print-number ((value w64))
@@ -202,7 +202,7 @@
           (store w8 pointer (add w64 (rem-u w64 n (constant w64 10)) (constant w64 48)))
           (set n (div-u w64 n (constant w64 10)))
           (if (eq w64 n (constant w64 0)) (exit)))
-    (system-call 1 (constant w64 2) pointer (sub w64 end pointer))
+    (call os-write (constant w64 2) pointer (sub w64 end pointer))
     (return (constant w64 0))))
 
 ;;; Garbage collection: a copying collector (Cheney). The roots are the object
@@ -364,7 +364,7 @@
         (offset (sar w64 (load w64 (add w64 frame (constant w64 8))) (constant w64 1)))
         (caller (load w64 (add w64 frame (constant w64 16)))))
     (if (eq w64 caller (constant w64 0))
-        (system-call 60 (sar w64 value (constant w64 1))))
+        (call os-exit (sar w64 value (constant w64 1))))
     (set stack (add w64 frame (shl w64 (add w64 count (constant w64 5)) (constant w64 3))))
     (set frame (load w64 (add w64 frame (constant w64 24))))
     (set function caller)
@@ -436,7 +436,7 @@
 
 (rule halt ()
   :image ((opcode #x00))
-  :action (system-call 60 (sar w64 (pop stack) (constant w64 1))))
+  :action (call os-exit (sar w64 (pop stack) (constant w64 1))))
 
 (rule drop ()
   :image ((opcode #x01))
@@ -1158,7 +1158,7 @@
                 (start (sar w64 (pop stack) (constant w64 1)))
                 (vector (pop stack))
                 (descriptor (sar w64 (pop stack) (constant w64 1))))
-            (push stack (shl w64 (system-call 1 descriptor
+            (push stack (shl w64 (call os-write descriptor
                                               (add w64 (add w64 vector (constant w64 7)) start)
                                               (sub w64 end start))
                              (constant w64 1)))))
@@ -1169,24 +1169,24 @@
                 (start (sar w64 (pop stack) (constant w64 1)))
                 (vector (pop stack))
                 (descriptor (sar w64 (pop stack) (constant w64 1))))
-            (push stack (shl w64 (system-call 0 descriptor
+            (push stack (shl w64 (call os-read descriptor
                                               (add w64 (add w64 vector (constant w64 7)) start)
                                               (sub w64 end start))
                              (constant w64 1)))))
 
-;;; Pops mode, flags and an octet vector holding a path ended by a zero octet;
-;;; opens the file and pushes the descriptor, or a negated error number.
+;;; Pops a mode (see OS-OPEN) and an octet vector holding a path ended by a
+;;; zero octet; opens the file and pushes the descriptor, or a negated error
+;;; number.
 (rule open-file ()
   :image ((opcode #x72))
   :action (let ((mode (sar w64 (pop stack) (constant w64 1)))
-                (flags (sar w64 (pop stack) (constant w64 1)))
                 (path (pop stack)))
-            (push stack (shl w64 (system-call 2 (add w64 path (constant w64 7)) flags mode)
+            (push stack (shl w64 (call os-open (add w64 path (constant w64 7)) mode)
                              (constant w64 1)))))
 
 (rule close-file ()
   :image ((opcode #x73))
-  :action (push stack (shl w64 (system-call 3 (sar w64 (pop stack) (constant w64 1)))
+  :action (push stack (shl w64 (call os-close (sar w64 (pop stack) (constant w64 1)))
                            (constant w64 1))))
 
 (rule collect ()
@@ -1379,8 +1379,9 @@
 ;;;
 ;;;   0   the magic number, the octets "EIGLIMG1"
 ;;;   1   the version of the format, 1
-;;;   2   the key of the kernel: a hash of its description, so that a kernel
-;;;       starts only from images of a kernel built from the same description
+;;;   2   the key of the kernel: a hash of its description and of its
+;;;       operating-system layer, so that a kernel starts only from images of
+;;;       a kernel built from the same descriptions
 ;;;   3   the address of the heap when saved
 ;;;   4   the length of the heap in octets
 ;;;   5   the address of NIL when saved
@@ -1402,7 +1403,7 @@
 (routine write-all ((descriptor w64) (buffer w64) (length w64))
   :action
   (seq (loop (if (eq w64 length (constant w64 0)) (exit))
-             (let ((count (system-call 1 descriptor buffer length)))
+             (let ((count (call os-write descriptor buffer length)))
                (if (le-s w64 count (constant w64 0)) (return (constant w64 1)))
                (set buffer (add w64 buffer count))
                (set length (sub w64 length count))))
@@ -1411,7 +1412,7 @@
 (routine read-all ((descriptor w64) (buffer w64) (length w64))
   :action
   (seq (loop (if (eq w64 length (constant w64 0)) (exit))
-             (let ((count (system-call 0 descriptor buffer length)))
+             (let ((count (call os-read descriptor buffer length)))
                (if (le-s w64 count (constant w64 0)) (return (constant w64 1)))
                (set buffer (add w64 buffer count))
                (set length (sub w64 length count))))
@@ -1443,8 +1444,7 @@
          (store w64 (add w64 header (constant w64 40)) (address nil-object))
          (store w64 (add w64 header (constant w64 48)) (address t-object))
          (store w64 (add w64 header (constant w64 56)) restart)
-         (let ((descriptor (system-call 2 (add w64 path (constant w64 7))
-                                        (constant w64 577) (constant w64 420))))
+         (let ((descriptor (call os-open (add w64 path (constant w64 7)) (constant w64 14))))
            (if (le-s w64 (constant w64 0) descriptor)
                (seq (set failed (call write-all descriptor header (constant w64 64)))
                     (set failed (or w64 failed
@@ -1461,7 +1461,7 @@
                     (set failed (or w64 failed
                                     (call write-all descriptor base
                                           (load w64 (add w64 header (constant w64 32))))))
-                    (system-call 3 descriptor))))
+                    (call os-close descriptor))))
          (if (eq w64 failed (constant w64 0))
              (push stack (add w64 (address t-object) (constant w64 9)))
              (push stack (add w64 (address nil-object) (constant w64 9)))))))
@@ -1499,7 +1499,7 @@
 (routine load-image ((path w64))
   :action
   (let ((header (address image-header))
-        (descriptor (system-call 2 path (constant w64 0) (constant w64 0))))
+        (descriptor (call os-open path (constant w64 1))))
     (if (lt-s w64 descriptor (constant w64 0)) (call fatal (constant w64 15)))
     (if (ne w64 (call read-all descriptor header (constant w64 64)) (constant w64 0))
         (call fatal (constant w64 16)))
@@ -1525,7 +1525,7 @@
           (call fatal (constant w64 16)))
       (if (ne w64 (call read-all descriptor (address from-space) length) (constant w64 0))
           (call fatal (constant w64 16)))
-      (system-call 3 descriptor)
+      (call os-close descriptor)
       (store w64 (address heap-state) (add w64 (address from-space) length))
       ;; Relocate the roots, then every object of the heap.
       (call relocate-range (add w64 (address nil-object) (constant w64 8))
@@ -1549,10 +1549,14 @@
       (push stack (call relocate (load w64 (add w64 header (constant w64 56)))))
       (return (constant w64 0)))))
 
-;;; System calls
+;;; The system interface
+;;;
+;;; Each instruction below calls one routine of the operating-system layer
+;;; (os-linux.description). Results are fixnums; a negative result is a negated
+;;; error number of the host.
 
-;;; Returns the word passed to the host for the argument VALUE of a system
-;;; call: a fixnum as its value, NIL as 0, a vector of octets as the address of
+;;; Returns the word passed to the host for the argument VALUE of a routine of
+;;; the layer: a fixnum as its value, NIL as 0, a vector of octets as the address of
 ;;; its octets, and a simple vector of vectors of octets as the address of a
 ;;; null-terminated array of the addresses of their octets, built at AREA.
 ;;; Nothing is allocated, so the addresses stay valid during the call.
@@ -1580,23 +1584,187 @@
                (return area)))
          (return value))))
 
-;;; Pops COUNT arguments, at most six, and the number of a system call of the
-;;; host; makes the call and pushes its result as a fixnum: a negated error
-;;; number on failure. An argument that is a simple vector holds at most 1023
-;;; vectors of octets.
-(rule system-call ((count index8))
-  :image ((opcode #x96) (count 8))
-  :action
-  (let ((arguments (address system-call-arguments))
-        (index (constant w64 0)))
-    (loop (if (eq w64 index (constant w64 6)) (exit))
-          (store w64 (add w64 arguments (shl w64 index (constant w64 3))) (constant w64 0))
-          (set index (add w64 index (constant w64 1))))
-    (set index count)
-    (loop (if (eq w64 index (constant w64 0)) (exit))
-          (set index (sub w64 index (constant w64 1)))
-          (store w64 (add w64 arguments (shl w64 index (constant w64 3)))
-                 (call marshal (pop stack)
-                       (add w64 (address pointer-arrays) (shl w64 index (constant w64 13))))))
-    (let ((number (sar w64 (pop stack) (constant w64 1))))
-      (push stack (shl w64 (system-call-block number arguments) (constant w64 1))))))
+
+;;; The address of the octets of a vector of octets, and its length.
+(routine octets-address ((vector w64)) :action (return (add w64 vector (constant w64 7))))
+(routine octets-length ((vector w64))
+  :action (return (sar w64 (load w64 (sub w64 vector (constant w64 1))) (constant w64 1))))
+
+(routine push-result ((value w64))
+  :action (seq (push stack (shl w64 value (constant w64 1))) (return (constant w64 0))))
+
+;;; Files. Paths are vectors of octets ended by a zero octet.
+
+(rule file-seek ()
+  :image ((opcode #x96))
+  :action (let ((whence (sar w64 (pop stack) (constant w64 1)))
+                (offset (sar w64 (pop stack) (constant w64 1)))
+                (descriptor (sar w64 (pop stack) (constant w64 1))))
+            (call push-result (call os-seek descriptor offset whence))))
+
+;;; Pops a vector of 24 octets and a path; fills the vector with the kind, the
+;;; size and the time of modification of the file (see OS-FILE-STATUS).
+(rule file-status ()
+  :image ((opcode #x97))
+  :action (let ((out (pop stack)) (path (pop stack)))
+            (call push-result (call os-file-status (call octets-address path) (call octets-address out)))))
+
+(rule delete-file ()
+  :image ((opcode #x98))
+  :action (call push-result (call os-delete-file (call octets-address (pop stack)))))
+
+(rule rename-file ()
+  :image ((opcode #x99))
+  :action (let ((to (pop stack)) (from (pop stack)))
+            (call push-result (call os-rename (call octets-address from) (call octets-address to)))))
+
+(rule make-directory ()
+  :image ((opcode #x9a))
+  :action (call push-result (call os-make-directory (call octets-address (pop stack)))))
+
+(rule remove-directory ()
+  :image ((opcode #x9b))
+  :action (call push-result (call os-remove-directory (call octets-address (pop stack)))))
+
+(rule open-directory ()
+  :image ((opcode #x9c))
+  :action (call push-result (call os-open-directory (call octets-address (pop stack)))))
+
+;;; Pops a vector of octets and a directory handle; fills the vector with names
+;;; of entries, each ended by a zero octet, and pushes their length, 0 at the
+;;; end of the directory.
+(rule read-directory ()
+  :image ((opcode #x9d))
+  :action (let ((out (pop stack))
+                (handle (sar w64 (pop stack) (constant w64 1))))
+            (call push-result (call os-read-directory handle (call octets-address out)
+                                    (call octets-length out)))))
+
+(rule close-directory ()
+  :image ((opcode #x9e))
+  :action (call push-result (call os-close-directory (sar w64 (pop stack) (constant w64 1)))))
+
+;;; Pops a vector of octets; copies the path of the current directory to it and
+;;; pushes the length of the path.
+(rule current-directory ()
+  :image ((opcode #x9f))
+  :action (let ((out (pop stack)))
+            (call push-result (call os-current-directory (call octets-address out) (call octets-length out)))))
+
+(rule change-directory ()
+  :image ((opcode #xa0))
+  :action (call push-result (call os-change-directory (call octets-address (pop stack)))))
+
+;;; Time
+
+;;; Pops 0 for real time or 1 for monotonic time; pushes it in nanoseconds.
+(rule clock ()
+  :image ((opcode #xa1))
+  :action (call push-result (call os-clock (sar w64 (pop stack) (constant w64 1)))))
+
+(rule sleep ()
+  :image ((opcode #xa2))
+  :action (call push-result (call os-sleep (sar w64 (pop stack) (constant w64 1)))))
+
+;;; The environment of the process
+
+(rule process-argument-count ()
+  :image ((opcode #xa3))
+  :action (call push-result (call os-argument-count)))
+
+;;; Pops a vector of octets and an index; copies the argument of the process at
+;;; the index to the vector, as far as it holds, and pushes its length.
+(rule process-argument ()
+  :image ((opcode #xa4))
+  :action (let ((out (pop stack))
+                (index (sar w64 (pop stack) (constant w64 1))))
+            (call push-result (call os-argument index (call octets-address out) (call octets-length out)))))
+
+(rule environment-count ()
+  :image ((opcode #xa5))
+  :action (call push-result (call os-environment-count)))
+
+;;; As PROCESS-ARGUMENT, for the entries NAME=VALUE of the environment.
+(rule environment-entry ()
+  :image ((opcode #xa6))
+  :action (let ((out (pop stack))
+                (index (sar w64 (pop stack) (constant w64 1))))
+            (call push-result (call os-environment-entry index (call octets-address out)
+                                    (call octets-length out)))))
+
+;;; Processes
+
+;;; Pops a vector of 16 octets; makes a pipe and stores its descriptors for
+;;; reading and for writing in the vector, as two words.
+(rule make-pipe ()
+  :image ((opcode #xa7))
+  :action (call push-result (call os-pipe (call octets-address (pop stack)))))
+
+;;; Pops the descriptors of the standard error, output and input of the new
+;;; process (each -1 to share this process's), its environment and its
+;;; arguments (simple vectors of strings as vectors of octets ended by a zero
+;;; octet), and the path of the program; pushes the identifier of the process.
+(rule spawn ()
+  :image ((opcode #xa8))
+  :action (let ((error (sar w64 (pop stack) (constant w64 1)))
+                (output (sar w64 (pop stack) (constant w64 1)))
+                (input (sar w64 (pop stack) (constant w64 1)))
+                (envp (call marshal (pop stack) (add w64 (address pointer-arrays) (constant w64 8192))))
+                (argv (call marshal (pop stack) (address pointer-arrays)))
+                (path (call octets-address (pop stack))))
+            (call push-result (call os-spawn path argv envp input output error))))
+
+(rule wait-process ()
+  :image ((opcode #xa9))
+  :action (call push-result (call os-wait (sar w64 (pop stack) (constant w64 1)))))
+
+;;; Sockets: an address is a vector of four octets.
+
+(rule socket-connect ()
+  :image ((opcode #xaa))
+  :action (let ((port (sar w64 (pop stack) (constant w64 1)))
+                (address (pop stack)))
+            (call push-result (call os-socket-connect (call octets-address address) port))))
+
+(rule socket-listen ()
+  :image ((opcode #xab))
+  :action (let ((backlog (sar w64 (pop stack) (constant w64 1)))
+                (port (sar w64 (pop stack) (constant w64 1)))
+                (address (pop stack)))
+            (call push-result (call os-socket-listen (call octets-address address) port backlog))))
+
+(rule socket-accept ()
+  :image ((opcode #xac))
+  :action (call push-result (call os-socket-accept (sar w64 (pop stack) (constant w64 1)))))
+
+(rule socket-local-port ()
+  :image ((opcode #xad))
+  :action (call push-result (call os-socket-local-port (sar w64 (pop stack) (constant w64 1)))))
+
+(rule udp-socket ()
+  :image ((opcode #xae))
+  :action (call push-result (call os-udp-socket)))
+
+;;; Pops a port, an address, a vector of octets and a socket; sends the octets
+;;; to the address and port.
+(rule send-to ()
+  :image ((opcode #xaf))
+  :action (let ((port (sar w64 (pop stack) (constant w64 1)))
+                (address (pop stack))
+                (buffer (pop stack))
+                (socket (sar w64 (pop stack) (constant w64 1))))
+            (call push-result (call os-send-to socket (call octets-address buffer) (call octets-length buffer)
+                                    (call octets-address address) port))))
+
+;;; Pops a vector of octets and a socket; receives octets into the vector and
+;;; pushes their number.
+(rule receive ()
+  :image ((opcode #xb0))
+  :action (let ((buffer (pop stack))
+                (socket (sar w64 (pop stack) (constant w64 1))))
+            (call push-result (call os-receive socket (call octets-address buffer) (call octets-length buffer)))))
+
+;;; Pushes the kind of the host: 0 for Linux, 1 for Windows.
+(rule host-system ()
+  :image ((opcode #xb1))
+  :action (call push-result (call os-host)))

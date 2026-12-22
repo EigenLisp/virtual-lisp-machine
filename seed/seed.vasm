@@ -493,7 +493,7 @@
   (argument-ref 0) (argument-ref 1) (argument-ref 2) (argument-ref 3) (write-octets))
 (primitive "%READ-OCTETS" 4
   (argument-ref 0) (argument-ref 1) (argument-ref 2) (argument-ref 3) (read-octets))
-(primitive "%OPEN-FILE" 3 (argument-ref 0) (argument-ref 1) (argument-ref 2) (open-file))
+(primitive "%OPEN-FILE" 2 (argument-ref 0) (argument-ref 1) (open-file))
 (primitive "%CLOSE-FILE" 1 (argument-ref 0) (close-file))
 (primitive "%HALT" 1 (argument-ref 0) (halt))
 (primitive "%COLLECT-GARBAGE" 0 (collect))
