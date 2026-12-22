@@ -15,7 +15,8 @@ generation of its kernel by the EigenLisp Metamachine."
   :components ((:module "src"
                 :serial t
                 :components ((:file "package")
-                             (:file "build"))))
+                             (:file "build")
+                             (:file "seed"))))
   :in-order-to ((test-op (test-op "eigl-vlm/test"))))
 
 (defsystem "eigl-vlm/test"
