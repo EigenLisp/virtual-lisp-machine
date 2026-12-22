@@ -62,3 +62,27 @@ status."
     (uiop:run-program (list (namestring kernel))
                       :input pathname :output :string :error-output :string
                       :ignore-error-status t)))
+
+(defun write-instruction-table (pathname &optional (machine (vlm-machine)))
+  "Write to PATHNAME a form that sets the variable *VLM-INSTRUCTIONS* to the
+table of the instructions of MACHINE: for each instruction, its name, its
+opcode, and for each operand its width in bits and :SIGNED or :UNSIGNED, in
+the order of the encoding. The form is read by the seed when Core is loaded,
+so that Core's assembler encodes instructions as the kernel decodes them."
+  (with-open-file (stream pathname :direction :output :if-exists :supersede
+                                   :external-format :utf-8)
+    (format stream ";;;; Generated from the description of the VLM. Do not edit.~%")
+    (format stream "(setq *vlm-instructions* '(~%")
+    (dolist (instruction (eigl-metamachine:machine-instructions machine))
+      (format stream " (~A ~D~{ (~D ~(:~A~))~})~%"
+              (eigl-metamachine:instruction-name instruction)
+              (eigl-metamachine:instruction-opcode instruction)
+              (loop for (field width constant) in (eigl-metamachine:instruction-image instruction)
+                    unless constant
+                      append (list width
+                                   (if (eigl-metamachine::%signed-type-p
+                                        machine
+                                        (eigl-metamachine::%parameter-type instruction field))
+                                       "signed" "unsigned")))))
+    (format stream "))~%"))
+  pathname)
