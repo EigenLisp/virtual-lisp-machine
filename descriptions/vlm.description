@@ -16,7 +16,8 @@
 ;;;; boxed slots after the header in bits 8 to 31, and the number of words after
 ;;;; the header in bits 32 to 63. Boxed slots precede raw data. Widetags: symbol
 ;;;; #x0F, simple-vector #x1F, string #x2F (UTF-32), octet-vector #x3F, code
-;;;; #x4F, function #x5F, double-float #x6F, instance #x7F.
+;;;; #x4F, function #x5F, double-float #x6F, instance #x7F. Core makes bignums
+;;;; with the widetag #x8F; the VLM has no instructions for them.
 ;;;;
 ;;;; Frames on the object stack (it grows toward lower addresses). After a
 ;;;; call of N arguments, FRAME points at: +0 the argument count, +8 the return
