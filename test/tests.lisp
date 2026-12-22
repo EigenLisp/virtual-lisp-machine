@@ -279,3 +279,34 @@ output and exit status."
   (check "an interpreted function called with too many arguments traps with code 6"
          (= 6 (nth-value 2 (run-seed-file "argument-counts.lisp")))))
 (register-test 'test-seed)
+
+(defun test-images ()
+  "A program saves an image, and the kernel starts from it."
+  (let* ((directory (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory)))
+         (image (namestring (merge-pathnames "test.image" directory)))
+         (program `((global-ref 1) (jump-if-not-nil restarted)
+                    (push-fixnum 5) (global-set 1)
+                    (push-function) (literal-octets path ,(+ (length image) 1)) (save-image)
+                    (jump-if-nil failed)
+                    (push-fixnum 0) (halt)
+                    failed (push-fixnum 1) (halt)
+                    restarted (global-ref 1) (push-fixnum 37) (fixnum-add) (halt)
+                    path (:octets ,image 0))))
+    (ensure-directories-exist directory)
+    (check "a program saves an image" (= 0 (status program)))
+    (check "the kernel starts from the image, with its globals"
+           (= 42 (nth-value 2 (uiop:run-program (list (namestring (kernel)) image)
+                                                :ignore-error-status t))))
+    (check "a kernel whose data lie elsewhere relocates the image"
+           (= 42 (nth-value 2 (uiop:run-program (list (namestring (seeded-kernel)) image)
+                                                :ignore-error-status t))))
+    (check "the kernel refuses a file that is not an image"
+           (search "trap 16"
+                   (nth-value 1 (uiop:run-program (list (namestring (kernel))
+                                                        (namestring (resource "test/tests.lisp")))
+                                                  :error-output :string :ignore-error-status t))))
+    (check "the kernel stops when it cannot open the image"
+           (search "trap 15"
+                   (nth-value 1 (uiop:run-program (list (namestring (kernel)) "/nonexistent.image")
+                                                  :error-output :string :ignore-error-status t))))))
+(register-test 'test-images)

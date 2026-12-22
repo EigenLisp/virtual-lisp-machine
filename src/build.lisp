@@ -19,11 +19,30 @@ characters are the octets."
     (list (intern "DATA" (quote #:eigl-description)) (intern "SEED" (quote #:eigl-description))
           :bytes string)))
 
+(defun %description-key (pathname)
+  "Return the key of the images of kernels built from the description at
+PATHNAME: the 64-bit FNV-1a hash of its octets."
+  (let ((hash 14695981039346656037))
+    (with-open-file (stream pathname :element-type '(unsigned-byte 8))
+      (loop for octet = (read-byte stream nil)
+            while octet
+            do (setf hash (ldb (byte 64 0) (* (logxor hash octet) 1099511628211)))))
+    hash))
+
+(defun %key-data-form (key)
+  "Return the data form IMAGE-KEY of the description: KEY in eight octets, least
+significant first, as a string whose characters are the octets."
+  (let ((string (make-string 8)))
+    (dotimes (index 8)
+      (setf (char string index) (code-char (ldb (byte 8 (* 8 index)) key))))
+    (list (intern "DATA" (quote #:eigl-description)) (intern "IMAGE-KEY" (quote #:eigl-description))
+          :bytes string)))
+
 (defun vlm-machine (&key seed)
   "Return the expanded machine of the VLM description, with SEED, a vector of
-octets or NIL, built in as the data SEED."
-  (let ((description (eigl-metamachine:read-description
-                      (asdf:system-relative-pathname "eigl-vlm" "descriptions/vlm.description"))))
+octets or NIL, built in as the data SEED, and the key of its images."
+  (let* ((pathname (asdf:system-relative-pathname "eigl-vlm" "descriptions/vlm.description"))
+         (description (eigl-metamachine:read-description pathname)))
     (eigl-metamachine:expand-machine
      (eigl-metamachine:parse-description
       (append (list (list* (intern "DESCRIPTION" (quote #:eigl-description))
@@ -32,7 +51,7 @@ octets or NIL, built in as the data SEED."
                            :word-size (eigl-metamachine:description-word-size description)
                            (eigl-metamachine::description-options description)))
               (eigl-metamachine:description-forms description)
-              (list (%seed-data-form seed)))))))
+              (list (%seed-data-form seed) (%key-data-form (%description-key pathname))))))))
 
 (defun host-target ()
   "Return the expanded target of the host: x86-64 Linux, the only target of

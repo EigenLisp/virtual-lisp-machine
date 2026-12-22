@@ -60,6 +60,7 @@
 (data heap-state :reserve 64)
 (data trap-message :bytes "EigenLisp VLM: unhandled trap ")
 (data digits :reserve 32)
+(data image-header :reserve 64)
 
 ;;; HEAP-STATE: +0 allocation pointer, +8 allocation limit, +16 base of the
 ;;; current space, +24 base of the other space, +32 scan pointer of the
@@ -96,7 +97,11 @@
    (set stack (add w64 (address object-stack) (constant w64 268435456)))
    (set frame stack)
    (set function (constant w64 0))
-   (call load-program)
+   ;; With an argument, the kernel starts from the image it names; without,
+   ;; from its program.
+   (if (lt-u w64 (constant w64 1) (load w64 (entry-stack)))
+       (call load-image (load w64 (add w64 (entry-stack) (constant w64 16))))
+       (call load-program))
    (call enter-function (constant w64 0) (constant w64 0))
    (dispatch)))
 
@@ -1363,3 +1368,181 @@
                   (seq (call enter-function count
                              (sub w64 (add w64 pc (constant w64 1)) (call code-bytes function)))
                        (dispatch))))))
+
+;;; Images
+
+;;; An image is the heap of a running VLM, saved to a file so that a kernel can
+;;; start from it in place of its program. The file holds, in words, least
+;;; significant octet first:
+;;;
+;;;   0   the magic number, the octets "EIGLIMG1"
+;;;   1   the version of the format, 1
+;;;   2   the key of the kernel: a hash of its description, so that a kernel
+;;;       starts only from images of a kernel built from the same description
+;;;   3   the address of the heap when saved
+;;;   4   the length of the heap in octets
+;;;   5   the address of NIL when saved
+;;;   6   the address of T when saved
+;;;   7   the function to call on starting, a pointer when saved
+;;;
+;;; followed by the five slots of NIL, the five slots of T, the 4096 globals,
+;;; and the heap. Pointers are saved as they were and relocated when the image
+;;; is loaded: the loader walks the heap object by object, as the collector
+;;; does, so raw data is never taken for a pointer. The stacks are not saved:
+;;; an image is saved with no special bindings in effect (trap code 14
+;;; otherwise), and the function called on starting begins afresh. A kernel
+;;; that cannot open the image named by its argument stops with code 15, and
+;;; one given a file that is not an image of its own kind with code 16.
+
+;;; The key of this kernel's images: eight octets, supplied by the build.
+;;; (data image-key ...) is appended to the description by the build.
+
+(routine write-all ((descriptor w64) (buffer w64) (length w64))
+  :action
+  (seq (loop (if (eq w64 length (constant w64 0)) (exit))
+             (let ((count (system-call 1 descriptor buffer length)))
+               (if (le-s w64 count (constant w64 0)) (return (constant w64 1)))
+               (set buffer (add w64 buffer count))
+               (set length (sub w64 length count))))
+       (return (constant w64 0))))
+
+(routine read-all ((descriptor w64) (buffer w64) (length w64))
+  :action
+  (seq (loop (if (eq w64 length (constant w64 0)) (exit))
+             (let ((count (system-call 0 descriptor buffer length)))
+               (if (le-s w64 count (constant w64 0)) (return (constant w64 1)))
+               (set buffer (add w64 buffer count))
+               (set length (sub w64 length count))))
+       (return (constant w64 0))))
+
+;;; Pops an octet vector holding a path ended by a zero octet, and the function
+;;; to call on starting; collects garbage, saves the image to the path, and
+;;; pushes T, or NIL when the file cannot be written.
+(rule save-image ()
+  :image ((opcode #x95))
+  :action
+  (seq (if (ne w64 (load w64 (add w64 (address heap-state) (constant w64 40)))
+               (address binding-stack))
+           (seq (call trap (constant w64 14) (peek stack 0) (constant w64 1)) (dispatch)))
+       ;; The path and the function stay on the stack, as roots, through the
+       ;; collection.
+       (call collect-garbage)
+       (let ((path (pop stack))
+             (restart (pop stack))
+             (header (address image-header))
+             (base (load w64 (add w64 (address heap-state) (constant w64 16))))
+             (failed (constant w64 1)))
+         (store w64 header (constant w64 3550891808412617029))
+         (store w64 (add w64 header (constant w64 8)) (constant w64 1))
+         (store w64 (add w64 header (constant w64 16)) (load w64 (address image-key)))
+         (store w64 (add w64 header (constant w64 24)) base)
+         (store w64 (add w64 header (constant w64 32))
+                (sub w64 (load w64 (address heap-state)) base))
+         (store w64 (add w64 header (constant w64 40)) (address nil-object))
+         (store w64 (add w64 header (constant w64 48)) (address t-object))
+         (store w64 (add w64 header (constant w64 56)) restart)
+         (let ((descriptor (system-call 2 (add w64 path (constant w64 7))
+                                        (constant w64 577) (constant w64 420))))
+           (if (le-s w64 (constant w64 0) descriptor)
+               (seq (set failed (call write-all descriptor header (constant w64 64)))
+                    (set failed (or w64 failed
+                                    (call write-all descriptor
+                                          (add w64 (address nil-object) (constant w64 8))
+                                          (constant w64 40))))
+                    (set failed (or w64 failed
+                                    (call write-all descriptor
+                                          (add w64 (address t-object) (constant w64 8))
+                                          (constant w64 40))))
+                    (set failed (or w64 failed
+                                    (call write-all descriptor (address globals)
+                                          (constant w64 32768))))
+                    (set failed (or w64 failed
+                                    (call write-all descriptor base
+                                          (load w64 (add w64 header (constant w64 32))))))
+                    (system-call 3 descriptor))))
+         (if (eq w64 failed (constant w64 0))
+             (push stack (add w64 (address t-object) (constant w64 9)))
+             (push stack (add w64 (address nil-object) (constant w64 9)))))))
+
+;;; Returns WORD relocated from the addresses saved in the image header to
+;;; those of this kernel.
+(routine relocate ((word w64))
+  :action
+  (let ((tag (and w64 word (constant w64 15)))
+        (header (address image-header)))
+    (if (or w64 (eq w64 (and w64 word (constant w64 1)) (constant w64 0))
+            (eq w64 tag (constant w64 11)))
+        (return word))
+    (let ((old (load w64 (add w64 header (constant w64 24))))
+          (base (and w64 word (not w64 (constant w64 15)))))
+      (if (and w64 (le-u w64 old base)
+               (lt-u w64 base (add w64 old (load w64 (add w64 header (constant w64 32))))))
+          (return (add w64 (sub w64 word old) (address from-space))))
+      (if (eq w64 word (add w64 (load w64 (add w64 header (constant w64 40))) (constant w64 9)))
+          (return (add w64 (address nil-object) (constant w64 9))))
+      (if (eq w64 word (add w64 (load w64 (add w64 header (constant w64 48))) (constant w64 9)))
+          (return (add w64 (address t-object) (constant w64 9))))
+      (return word))))
+
+(routine relocate-range ((start w64) (end w64))
+  :action
+  (let ((address start))
+    (loop (if (eq w64 address end) (exit))
+          (store w64 address (call relocate (load w64 address)))
+          (set address (add w64 address (constant w64 8))))
+    (return (constant w64 0))))
+
+;;; Loads the image at PATH, a C string, into FROM-SPACE, and pushes the
+;;; function to call on starting.
+(routine load-image ((path w64))
+  :action
+  (let ((header (address image-header))
+        (descriptor (system-call 2 path (constant w64 0) (constant w64 0))))
+    (if (lt-s w64 descriptor (constant w64 0)) (call fatal (constant w64 15)))
+    (if (ne w64 (call read-all descriptor header (constant w64 64)) (constant w64 0))
+        (call fatal (constant w64 16)))
+    (if (ne w64 (load w64 header) (constant w64 3550891808412617029))
+        (call fatal (constant w64 16)))
+    (if (ne w64 (load w64 (add w64 header (constant w64 8))) (constant w64 1))
+        (call fatal (constant w64 16)))
+    (if (ne w64 (load w64 (add w64 header (constant w64 16))) (load w64 (address image-key)))
+        (call fatal (constant w64 16)))
+    (if (lt-u w64 (constant w64 67108864) (load w64 (add w64 header (constant w64 32))))
+        (call fatal (constant w64 16)))
+    (let ((length (load w64 (add w64 header (constant w64 32)))))
+      (if (ne w64 (call read-all descriptor (add w64 (address nil-object) (constant w64 8))
+                        (constant w64 40))
+              (constant w64 0))
+          (call fatal (constant w64 16)))
+      (if (ne w64 (call read-all descriptor (add w64 (address t-object) (constant w64 8))
+                        (constant w64 40))
+              (constant w64 0))
+          (call fatal (constant w64 16)))
+      (if (ne w64 (call read-all descriptor (address globals) (constant w64 32768))
+              (constant w64 0))
+          (call fatal (constant w64 16)))
+      (if (ne w64 (call read-all descriptor (address from-space) length) (constant w64 0))
+          (call fatal (constant w64 16)))
+      (system-call 3 descriptor)
+      (store w64 (address heap-state) (add w64 (address from-space) length))
+      ;; Relocate the roots, then every object of the heap.
+      (call relocate-range (add w64 (address nil-object) (constant w64 8))
+            (add w64 (address nil-object) (constant w64 48)))
+      (call relocate-range (add w64 (address t-object) (constant w64 8))
+            (add w64 (address t-object) (constant w64 48)))
+      (call relocate-range (address globals) (add w64 (address globals) (constant w64 32768)))
+      (let ((scan (address from-space))
+            (end (add w64 (address from-space) length)))
+        (loop (if (eq w64 scan end) (exit))
+              (let ((first (load w64 scan)))
+                (if (eq w64 (and w64 first (constant w64 15)) (constant w64 15))
+                    (seq (call relocate-range (add w64 scan (constant w64 8))
+                               (add w64 (add w64 scan (constant w64 8))
+                                    (shl w64 (and w64 (shr w64 first (constant w64 8))
+                                                  (constant w64 16777215))
+                                         (constant w64 3))))
+                         (set scan (add w64 scan (call object-size first))))
+                    (seq (call relocate-range scan (add w64 scan (constant w64 16)))
+                         (set scan (add w64 scan (constant w64 16))))))))
+      (push stack (call relocate (load w64 (add w64 header (constant w64 56)))))
+      (return (constant w64 0)))))
