@@ -12,7 +12,7 @@
 ;;;; association list; other variables are the values of their symbols.
 ;;;; Interpreted functions are VLM functions whose code is TRAMPOLINE-CODE.
 
-(globals symbol-table eval eval-progn apply-interpreted trampoline-code macro-table assq
+(globals symbol-table eval eval-progn apply-interpreted argument-count-error trampoline-code macro-table assq
          quote-symbol if-symbol progn-symbol setq-symbol lambda-symbol function-symbol
          rest-symbol quasiquote-symbol unquote-symbol unquote-splicing-symbol
          intern string-equal make-string
@@ -395,7 +395,8 @@
 
 ;;; (apply-interpreted function arguments): applies an interpreted function,
 ;;; whose environment holds its parameters, its body and its lexical
-;;; environment.
+;;; environment. Too few or too many arguments trap with code 6, as for a
+;;; compiled function, through ARGUMENT-COUNT-ERROR.
 (function apply-interpreted (:arguments (2 2) :locals (parameters body environment arguments parameter))
   (argument-ref 0) (push-fixnum 1) (object-ref)
   (dup) (push-fixnum 1) (object-ref) (local-set parameters)
@@ -408,15 +409,24 @@
   (local-ref parameter) (global-ref rest-symbol) (eq) (jump-if-nil single)
   (local-ref parameters) (cdr) (car) (local-ref arguments) (cons)
   (local-ref environment) (cons) (local-set environment)
-  (jump bound)
+  (jump body)
   single
+  (local-ref arguments) (jump-if-nil mismatch)
   (local-ref parameter) (local-ref arguments) (car) (cons)
   (local-ref environment) (cons) (local-set environment)
   (local-ref parameters) (cdr) (local-set parameters)
   (local-ref arguments) (cdr) (local-set arguments)
   (jump again)
   bound
-  (global-ref eval-progn) (local-ref body) (local-ref environment) (call 2) (return-single))
+  (local-ref arguments) (jump-if-not-nil mismatch)
+  body
+  (global-ref eval-progn) (local-ref body) (local-ref environment) (call 2) (return-single)
+  mismatch
+  (global-ref argument-count-error) (argument-ref 0) (call 1) (return-single))
+
+;;; Takes no arguments: called with one, it traps with code 6.
+(function argument-count-error (:arguments (0 0))
+  (push-nil) (return-single))
 
 ;;; The code of every interpreted function: it collects its arguments into a
 ;;; list and applies the interpreter.
