@@ -218,3 +218,38 @@ the result of the instruction."
     (check "the built-in seed runs"
            (= 33 (nth-value 2 (run-program kernel #()))))))
 (register-test 'test-built-in-seed)
+
+(defun test-stack-exhaustion ()
+  "Unbounded recursion exhausts the object stack and is fatal, not silent."
+  (check "unbounded recursion exits with 70"
+         (= 70 (status '((push-function) (call 0))))))
+(register-test 'test-stack-exhaustion)
+
+(defvar *seeded-kernel* nil
+  "The kernel built with the seed, for the tests.")
+
+(defun seeded-kernel ()
+  "Return the kernel with the seed, building it on first use."
+  (or *seeded-kernel*
+      (setf *seeded-kernel*
+            (build-seeded-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory))))))
+
+(defun run-seed-file (name)
+  "Run the seed test file NAME on the seeded kernel. Return its output, error
+output and exit status."
+  (uiop:run-program (list (namestring (seeded-kernel)))
+                    :input (resource (format nil "test/seed/~A" name))
+                    :output :string :error-output :string :ignore-error-status t))
+
+(defun test-seed ()
+  "The seed reads and evaluates forms from standard input."
+  (check "closures, recursion, macros, &rest and APPLY"
+         (= 42 (nth-value 2 (run-seed-file "closures-and-macros.lisp"))))
+  (multiple-value-bind (output error-output status) (run-seed-file "strings-and-output.lisp")
+    (declare (ignore error-output))
+    (check "a string is copied into octets and written out"
+           (string= output (format nil "Hello, EigenLisp~%")))
+    (check "#\\A reads as the character of code 65" (= 65 status)))
+  (check "recursion 200000 deep, and a collection"
+         (= 2 (nth-value 2 (run-seed-file "deep-recursion.lisp")))))
+(register-test 'test-seed)

@@ -1,0 +1,10 @@
+;;;; Strings, characters and output in the seed.
+(%object-set 'fset 2 (lambda (name function) (%object-set name 2 function)))
+(setq text "Hello, EigenLisp")
+(setq out (%allocate-object 63 1 3))
+(%object-set out 0 17)
+(fset 'copy (lambda (i) (if (%fixnum-equal i 16) nil (progn (%raw-set8 out i (%raw-ref32 text i)) (copy (%fixnum-add i 1))))))
+(copy 0)
+(%raw-set8 out 16 10)
+(%write-octets 1 out 0 17)
+(%halt (%character-code #\A))
