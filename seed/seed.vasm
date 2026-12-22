@@ -1,0 +1,545 @@
+;;;; seed.vasm
+;;;; The seed of EigenLisp: a reader and an evaluator, in VLM assembly
+;;;; language. Built into the kernel, it reads forms from standard input and
+;;;; evaluates them, so that EigenLisp Core is loaded from its source.
+;;;;
+;;;; Copyright (c) 2026 The EigenLisp Contributors. MIT License.
+;;;;
+;;;; The language of the seed: symbols, fixnums, strings and characters; the
+;;;; special forms QUOTE, IF, PROGN, SETQ (one variable), LAMBDA (required
+;;;; parameters and &REST) and FUNCTION; macros, defined with the primitive
+;;;; %SET-MACRO; and the primitives below. Lexical variables are held in an
+;;;; association list; other variables are the values of their symbols.
+;;;; Interpreted functions are VLM functions whose code is TRAMPOLINE-CODE.
+
+(globals symbol-table eval eval-progn apply-interpreted argument-count-error trampoline-code macro-table assq
+         quote-symbol if-symbol progn-symbol setq-symbol lambda-symbol function-symbol
+         rest-symbol quasiquote-symbol unquote-symbol unquote-splicing-symbol
+         intern string-equal make-string
+         read read-char peek-char unread-char skip-whitespace delimiter-p read-list
+         read-token read-string read-character token-buffer buffer buffer-position
+         buffer-end eof-count)
+
+;;; Association lists
+
+(function assq (:arguments (2 2) :locals (list))
+  (argument-ref 1) (local-set list)
+  again
+  (local-ref list) (jump-if-nil none)
+  (local-ref list) (car) (car) (argument-ref 0) (eq) (jump-if-not-nil found)
+  (local-ref list) (cdr) (local-set list) (jump again)
+  found
+  (local-ref list) (car) (return-single)
+  none
+  (push-nil) (return-single))
+
+;;; Strings and symbols
+
+;;; (string-equal a b): true when the strings A and B have the same characters.
+(function string-equal (:arguments (2 2) :locals (length index))
+  (argument-ref 0) (push-fixnum 0) (object-ref) (local-set length)
+  (local-ref length) (argument-ref 1) (push-fixnum 0) (object-ref) (fixnum-eq)
+  (jump-if-nil different)
+  (push-fixnum 0) (local-set index)
+  again
+  (local-ref index) (local-ref length) (fixnum-eq) (jump-if-not-nil same)
+  (argument-ref 0) (local-ref index) (raw-ref32)
+  (argument-ref 1) (local-ref index) (raw-ref32)
+  (fixnum-eq) (jump-if-nil different)
+  (local-ref index) (push-fixnum 1) (fixnum-add) (local-set index)
+  (jump again)
+  same
+  (push-t) (return-single)
+  different
+  (push-nil) (return-single))
+
+;;; (make-string length upcase): a new string of the first LENGTH octets of
+;;; the token buffer, as characters, upcased when UPCASE is true.
+(function make-string (:arguments (2 2) :locals (string index code))
+  (push-fixnum 47) (push-fixnum 1)
+  (argument-ref 0) (push-fixnum 4) (fixnum-mul) (push-fixnum 7) (fixnum-add)
+  (push-fixnum -3) (fixnum-shift) (push-fixnum 1) (fixnum-add)
+  (allocate-object) (local-set string)
+  (local-ref string) (push-fixnum 0) (argument-ref 0) (object-set) (drop)
+  (push-fixnum 0) (local-set index)
+  again
+  (local-ref index) (argument-ref 0) (fixnum-eq) (jump-if-not-nil done)
+  (global-ref token-buffer) (local-ref index) (raw-ref8) (local-set code)
+  (argument-ref 1) (jump-if-nil store)
+  (local-ref code) (push-fixnum 97) (fixnum-lt-s) (jump-if-not-nil store)
+  (push-fixnum 122) (local-ref code) (fixnum-lt-s) (jump-if-not-nil store)
+  (local-ref code) (push-fixnum 32) (fixnum-sub) (local-set code)
+  store
+  (local-ref string) (local-ref index) (local-ref code) (raw-set32) (drop)
+  (local-ref index) (push-fixnum 1) (fixnum-add) (local-set index)
+  (jump again)
+  done
+  (local-ref string) (return-single))
+
+;;; (intern name): the symbol named by the string NAME, made if necessary. A
+;;; new symbol is unbound, except that a name beginning with a colon makes a
+;;; keyword, whose value is itself.
+(function intern (:arguments (1 1) :locals (list symbol))
+  (global-ref symbol-table) (local-set list)
+  again
+  (local-ref list) (jump-if-nil make)
+  (global-ref string-equal) (local-ref list) (car) (push-fixnum 0) (object-ref)
+  (argument-ref 0) (call 2) (jump-if-not-nil found)
+  (local-ref list) (cdr) (local-set list) (jump again)
+  found
+  (local-ref list) (car) (return-single)
+  make
+  (push-fixnum 15) (push-fixnum 5) (push-fixnum 5) (allocate-object) (local-set symbol)
+  (local-ref symbol) (push-fixnum 0) (argument-ref 0) (object-set) (drop)
+  (local-ref symbol) (push-fixnum 1) (push-unbound) (object-set) (drop)
+  (local-ref symbol) (global-ref symbol-table) (cons) (global-set symbol-table)
+  (argument-ref 0) (push-fixnum 0) (object-ref) (push-fixnum 0) (fixnum-eq)
+  (jump-if-not-nil return)
+  (argument-ref 0) (push-fixnum 0) (raw-ref32) (push-fixnum 58) (fixnum-eq)
+  (jump-if-nil return)
+  (local-ref symbol) (push-fixnum 1) (local-ref symbol) (object-set) (drop)
+  return
+  (local-ref symbol) (return-single))
+
+;;; The reader. Characters are read as octets from standard input.
+
+(function read-char (:arguments (0 0))
+  (global-ref unread-char) (push-fixnum -2) (fixnum-eq) (jump-if-not-nil fresh)
+  (global-ref unread-char) (push-fixnum -2) (global-set unread-char) (return-single)
+  fresh
+  (global-ref buffer-position) (global-ref buffer-end) (fixnum-lt-s) (jump-if-not-nil take)
+  (push-fixnum 0) (global-ref buffer) (push-fixnum 0) (push-fixnum 65536) (read-octets)
+  (global-set buffer-end) (push-fixnum 0) (global-set buffer-position)
+  (global-ref buffer-end) (push-fixnum 0) (fixnum-le-s) (jump-if-nil take)
+  (push-fixnum -1) (return-single)
+  take
+  (global-ref buffer) (global-ref buffer-position) (raw-ref8)
+  (global-ref buffer-position) (push-fixnum 1) (fixnum-add) (global-set buffer-position)
+  (return-single))
+
+(function peek-char (:arguments (0 0))
+  (global-ref read-char) (call 0) (dup) (global-set unread-char) (return-single))
+
+;;; (delimiter-p code): true for the end of input, white space, parentheses,
+;;; double quotes, single quotes, backquotes, commas and semicolons.
+(function delimiter-p (:arguments (1 1))
+  (argument-ref 0) (push-fixnum -1) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 32) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 9) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 10) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 13) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 40) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 41) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 34) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 39) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 96) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 44) (fixnum-eq) (jump-if-not-nil yes)
+  (argument-ref 0) (push-fixnum 59) (fixnum-eq) (jump-if-not-nil yes)
+  (push-nil) (return-single)
+  yes
+  (push-t) (return-single))
+
+(function skip-whitespace (:arguments (0 0) :locals (code))
+  again
+  (global-ref peek-char) (call 0) (local-set code)
+  (local-ref code) (push-fixnum 32) (fixnum-eq) (jump-if-not-nil consume)
+  (local-ref code) (push-fixnum 9) (fixnum-eq) (jump-if-not-nil consume)
+  (local-ref code) (push-fixnum 10) (fixnum-eq) (jump-if-not-nil consume)
+  (local-ref code) (push-fixnum 13) (fixnum-eq) (jump-if-not-nil consume)
+  (local-ref code) (push-fixnum 59) (fixnum-eq) (jump-if-not-nil comment)
+  (push-nil) (return-single)
+  consume
+  (global-ref read-char) (call 0) (drop) (jump again)
+  comment
+  (global-ref read-char) (call 0) (local-set code)
+  (local-ref code) (push-fixnum 10) (fixnum-eq) (jump-if-not-nil again)
+  (local-ref code) (push-fixnum -1) (fixnum-eq) (jump-if-not-nil again)
+  (jump comment))
+
+;;; (read-token): reads characters up to a delimiter into the token buffer,
+;;; and returns how many.
+(function read-token (:arguments (0 0) :locals (length code))
+  (push-fixnum 0) (local-set length)
+  again
+  (global-ref peek-char) (call 0) (local-set code)
+  (global-ref delimiter-p) (local-ref code) (call 1) (jump-if-not-nil done)
+  (global-ref read-char) (call 0) (drop)
+  (global-ref token-buffer) (local-ref length) (local-ref code) (raw-set8) (drop)
+  (local-ref length) (push-fixnum 1) (fixnum-add) (local-set length)
+  (jump again)
+  done
+  (local-ref length) (return-single))
+
+;;; (read-string): reads a string after its opening double quote.
+(function read-string (:arguments (0 0) :locals (length code))
+  (push-fixnum 0) (local-set length)
+  again
+  (global-ref read-char) (call 0) (local-set code)
+  (local-ref code) (push-fixnum 34) (fixnum-eq) (jump-if-not-nil done)
+  (local-ref code) (push-fixnum -1) (fixnum-eq) (jump-if-not-nil done)
+  (local-ref code) (push-fixnum 92) (fixnum-eq) (jump-if-nil store)
+  (global-ref read-char) (call 0) (local-set code)
+  store
+  (global-ref token-buffer) (local-ref length) (local-ref code) (raw-set8) (drop)
+  (local-ref length) (push-fixnum 1) (fixnum-add) (local-set length)
+  (jump again)
+  done
+  (global-ref make-string) (local-ref length) (push-nil) (call 2) (return-single))
+
+;;; (read-character): reads a character after #\. A single character stands
+;;; for itself; the names Space, Newline, Tab and Return are recognized.
+(function read-character (:arguments (0 0) :locals (code length name))
+  (global-ref read-char) (call 0) (local-set code)
+  (global-ref delimiter-p) (global-ref peek-char) (call 0) (call 1)
+  (jump-if-not-nil single)
+  (local-ref code) (global-set unread-char)
+  (global-ref read-token) (call 0) (local-set length)
+  (global-ref make-string) (local-ref length) (push-t) (call 2) (local-set name)
+  (global-ref string-equal) (local-ref name) (literal "SPACE") (call 2) (jump-if-nil not-space)
+  (push-fixnum 32) (make-character) (return-single)
+  not-space
+  (global-ref string-equal) (local-ref name) (literal "NEWLINE") (call 2) (jump-if-nil not-newline)
+  (push-fixnum 10) (make-character) (return-single)
+  not-newline
+  (global-ref string-equal) (local-ref name) (literal "TAB") (call 2) (jump-if-nil not-tab)
+  (push-fixnum 9) (make-character) (return-single)
+  not-tab
+  (global-ref string-equal) (local-ref name) (literal "RETURN") (call 2) (jump-if-nil unknown)
+  (push-fixnum 13) (make-character) (return-single)
+  unknown
+  (push-fixnum 1) (push-fixnum 0) (fixnum-truncate)
+  single
+  (local-ref code) (make-character) (return-single))
+
+;;; (read-list): reads the elements of a list after its opening parenthesis.
+(function read-list (:arguments (0 0) :locals (head tail code cell))
+  (push-nil) (local-set head) (push-nil) (local-set tail)
+  again
+  (global-ref skip-whitespace) (call 0) (drop)
+  (global-ref peek-char) (call 0) (local-set code)
+  (local-ref code) (push-fixnum 41) (fixnum-eq) (jump-if-not-nil close)
+  (local-ref code) (push-fixnum -1) (fixnum-eq) (jump-if-not-nil end)
+  (local-ref code) (push-fixnum 46) (fixnum-eq) (jump-if-nil element)
+  (global-ref read-char) (call 0) (drop)
+  (global-ref delimiter-p) (global-ref peek-char) (call 0) (call 1) (jump-if-nil element-after-dot)
+  ;; A dotted pair.
+  (local-ref tail) (global-ref read) (call 0) (set-cdr) (drop)
+  (global-ref skip-whitespace) (call 0) (drop)
+  (global-ref read-char) (call 0) (drop)
+  (jump end)
+  element-after-dot
+  ;; A token beginning with a dot, such as a symbol: not supported by the seed.
+  (push-fixnum 1) (push-fixnum 0) (fixnum-truncate)
+  element
+  (global-ref read) (call 0) (push-nil) (cons) (local-set cell)
+  (local-ref head) (jump-if-not-nil append)
+  (local-ref cell) (local-set head) (local-ref cell) (local-set tail) (jump again)
+  append
+  (local-ref tail) (local-ref cell) (set-cdr) (drop)
+  (local-ref cell) (local-set tail) (jump again)
+  close
+  (global-ref read-char) (call 0) (drop)
+  end
+  (local-ref head) (return-single))
+
+;;; (read): reads one object; at the end of input, returns the unbound marker.
+(function read (:arguments (0 0) :locals (code length index value sign))
+  again
+  (global-ref skip-whitespace) (call 0) (drop)
+  (global-ref read-char) (call 0) (local-set code)
+  (local-ref code) (push-fixnum -1) (fixnum-eq) (jump-if-nil not-end)
+  (push-unbound) (return-single)
+  not-end
+  (local-ref code) (push-fixnum 40) (fixnum-eq) (jump-if-nil not-list)
+  (global-ref read-list) (call 0) (return-single)
+  not-list
+  (local-ref code) (push-fixnum 41) (fixnum-eq) (jump-if-not-nil again)
+  (local-ref code) (push-fixnum 39) (fixnum-eq) (jump-if-nil not-quote)
+  (global-ref quote-symbol) (global-ref read) (call 0) (push-nil) (cons) (cons) (return-single)
+  not-quote
+  ;; Backquote: `x reads as (quasiquote x), ,x as (unquote x) and ,@x as
+  ;; (unquote-splicing x); their meaning is given by a macro of Core.
+  (local-ref code) (push-fixnum 96) (fixnum-eq) (jump-if-nil not-backquote)
+  (global-ref quasiquote-symbol) (global-ref read) (call 0) (push-nil) (cons) (cons) (return-single)
+  not-backquote
+  (local-ref code) (push-fixnum 44) (fixnum-eq) (jump-if-nil not-unquote)
+  (global-ref peek-char) (call 0) (push-fixnum 64) (fixnum-eq) (jump-if-nil plain-unquote)
+  (global-ref read-char) (call 0) (drop)
+  (global-ref unquote-splicing-symbol) (global-ref read) (call 0) (push-nil) (cons) (cons) (return-single)
+  plain-unquote
+  (global-ref unquote-symbol) (global-ref read) (call 0) (push-nil) (cons) (cons) (return-single)
+  not-unquote
+  (local-ref code) (push-fixnum 34) (fixnum-eq) (jump-if-nil not-string)
+  (global-ref read-string) (call 0) (return-single)
+  not-string
+  (local-ref code) (push-fixnum 35) (fixnum-eq) (jump-if-nil token)
+  (global-ref read-char) (call 0) (local-set code)
+  (local-ref code) (push-fixnum 39) (fixnum-eq) (jump-if-nil not-function)
+  (global-ref function-symbol) (global-ref read) (call 0) (push-nil) (cons) (cons) (return-single)
+  not-function
+  (local-ref code) (push-fixnum 92) (fixnum-eq) (jump-if-nil bad-dispatch)
+  (global-ref read-character) (call 0) (return-single)
+  bad-dispatch
+  (push-fixnum 1) (push-fixnum 0) (fixnum-truncate)
+  token
+  (local-ref code) (global-set unread-char)
+  (global-ref read-token) (call 0) (local-set length)
+  ;; A token of an optional minus sign and at least one digit is a fixnum.
+  (push-fixnum 0) (local-set index) (push-fixnum 1) (local-set sign) (push-fixnum 0) (local-set value)
+  (global-ref token-buffer) (push-fixnum 0) (raw-ref8) (push-fixnum 45) (fixnum-eq)
+  (jump-if-nil digits)
+  (local-ref length) (push-fixnum 1) (fixnum-eq) (jump-if-not-nil symbol)
+  (push-fixnum -1) (local-set sign) (push-fixnum 1) (local-set index)
+  digits
+  (local-ref index) (local-ref length) (fixnum-eq) (jump-if-not-nil number)
+  (global-ref token-buffer) (local-ref index) (raw-ref8) (local-set code)
+  (local-ref code) (push-fixnum 48) (fixnum-lt-s) (jump-if-not-nil symbol)
+  (push-fixnum 57) (local-ref code) (fixnum-lt-s) (jump-if-not-nil symbol)
+  (local-ref value) (push-fixnum 10) (fixnum-mul) (local-ref code) (push-fixnum 48) (fixnum-sub)
+  (fixnum-add) (local-set value)
+  (local-ref index) (push-fixnum 1) (fixnum-add) (local-set index)
+  (jump digits)
+  number
+  (local-ref value) (local-ref sign) (fixnum-mul) (return-single)
+  symbol
+  (global-ref intern) (global-ref make-string) (local-ref length) (push-t) (call 2) (call 1)
+  (return-single))
+
+;;; The evaluator
+
+;;; (eval form environment)
+(function eval (:arguments (2 2) :locals (form environment head operator count rest value))
+  (argument-ref 0) (local-set form) (argument-ref 1) (local-set environment)
+  (local-ref form) (widetag-of) (push-fixnum 15) (fixnum-eq) (jump-if-nil not-symbol)
+  (global-ref assq) (local-ref form) (local-ref environment) (call 2) (dup)
+  (jump-if-nil global-variable)
+  (cdr) (return-single)
+  global-variable
+  (drop) (local-ref form) (symbol-value) (return-single)
+  not-symbol
+  (local-ref form) (tag-of) (push-fixnum 3) (fixnum-eq) (jump-if-not-nil compound)
+  (local-ref form) (return-single)
+  compound
+  (local-ref form) (car) (local-set head)
+  (local-ref head) (global-ref quote-symbol) (eq) (jump-if-nil not-quote)
+  (local-ref form) (cdr) (car) (return-single)
+  not-quote
+  (local-ref head) (global-ref if-symbol) (eq) (jump-if-nil not-if)
+  (global-ref eval) (local-ref form) (cdr) (car) (local-ref environment) (call 2)
+  (jump-if-nil else)
+  (global-ref eval) (local-ref form) (cdr) (cdr) (car) (local-ref environment) (call 2)
+  (return-single)
+  else
+  (global-ref eval) (local-ref form) (cdr) (cdr) (cdr) (car) (local-ref environment) (call 2)
+  (return-single)
+  not-if
+  (local-ref head) (global-ref progn-symbol) (eq) (jump-if-nil not-progn)
+  (global-ref eval-progn) (local-ref form) (cdr) (local-ref environment) (call 2)
+  (return-single)
+  not-progn
+  (local-ref head) (global-ref setq-symbol) (eq) (jump-if-nil not-setq)
+  (global-ref eval) (local-ref form) (cdr) (cdr) (car) (local-ref environment) (call 2)
+  (local-set value)
+  (global-ref assq) (local-ref form) (cdr) (car) (local-ref environment) (call 2) (dup)
+  (jump-if-nil setq-global)
+  (local-ref value) (set-cdr) (return-single)
+  setq-global
+  (drop) (local-ref form) (cdr) (car) (local-ref value) (set-symbol-value) (return-single)
+  not-setq
+  (local-ref head) (global-ref lambda-symbol) (eq) (jump-if-nil not-lambda)
+  (global-ref trampoline-code)
+  (local-ref form) (cdr) (car) (local-ref form) (cdr) (cdr) (local-ref environment)
+  (make-closure 3) (return-single)
+  not-lambda
+  (local-ref head) (global-ref function-symbol) (eq) (jump-if-nil not-function)
+  (local-ref form) (cdr) (car) (widetag-of) (push-fixnum 15) (fixnum-eq)
+  (jump-if-nil function-lambda)
+  (local-ref form) (cdr) (car) (push-fixnum 2) (object-ref) (return-single)
+  function-lambda
+  (global-ref eval) (local-ref form) (cdr) (car) (local-ref environment) (call 2)
+  (return-single)
+  not-function
+  (global-ref assq) (local-ref head) (global-ref macro-table) (call 2) (dup)
+  (jump-if-nil not-macro)
+  ;; A macro: evaluate its expansion.
+  (cdr) (local-set operator)
+  (global-ref eval) (local-ref operator) (local-ref form) (local-ref environment) (call 2)
+  (local-ref environment) (call 2) (return-single)
+  not-macro
+  (drop)
+  ;; A call: the operator, then the arguments evaluated in order.
+  (local-ref head) (widetag-of) (push-fixnum 15) (fixnum-eq) (jump-if-nil operator-lambda)
+  (local-ref head) (push-fixnum 2) (object-ref) (jump arguments)
+  operator-lambda
+  (global-ref eval) (local-ref head) (local-ref environment) (call 2)
+  arguments
+  (push-fixnum 0) (local-set count) (local-ref form) (cdr) (local-set rest)
+  next-argument
+  (local-ref rest) (jump-if-nil call)
+  (global-ref eval) (local-ref rest) (car) (local-ref environment) (call 2)
+  (local-ref count) (push-fixnum 1) (fixnum-add) (local-set count)
+  (local-ref rest) (cdr) (local-set rest) (jump next-argument)
+  call
+  (local-ref count) (call-dynamic) (return-single))
+
+;;; (eval-progn forms environment): evaluates FORMS in order; returns the value
+;;; of the last, or NIL.
+(function eval-progn (:arguments (2 2) :locals (forms value))
+  (push-nil) (local-set value) (argument-ref 0) (local-set forms)
+  again
+  (local-ref forms) (jump-if-nil done)
+  (global-ref eval) (local-ref forms) (car) (argument-ref 1) (call 2) (local-set value)
+  (local-ref forms) (cdr) (local-set forms) (jump again)
+  done
+  (local-ref value) (return-single))
+
+;;; (apply-interpreted function arguments): applies an interpreted function,
+;;; whose environment holds its parameters, its body and its lexical
+;;; environment. Too few or too many arguments trap with code 6, as for a
+;;; compiled function, through ARGUMENT-COUNT-ERROR.
+(function apply-interpreted (:arguments (2 2) :locals (parameters body environment arguments parameter))
+  (argument-ref 0) (push-fixnum 1) (object-ref)
+  (dup) (push-fixnum 1) (object-ref) (local-set parameters)
+  (dup) (push-fixnum 2) (object-ref) (local-set body)
+  (push-fixnum 3) (object-ref) (local-set environment)
+  (argument-ref 1) (local-set arguments)
+  again
+  (local-ref parameters) (jump-if-nil bound)
+  (local-ref parameters) (car) (local-set parameter)
+  (local-ref parameter) (global-ref rest-symbol) (eq) (jump-if-nil single)
+  (local-ref parameters) (cdr) (car) (local-ref arguments) (cons)
+  (local-ref environment) (cons) (local-set environment)
+  (jump body)
+  single
+  (local-ref arguments) (jump-if-nil mismatch)
+  (local-ref parameter) (local-ref arguments) (car) (cons)
+  (local-ref environment) (cons) (local-set environment)
+  (local-ref parameters) (cdr) (local-set parameters)
+  (local-ref arguments) (cdr) (local-set arguments)
+  (jump again)
+  bound
+  (local-ref arguments) (jump-if-not-nil mismatch)
+  body
+  (global-ref eval-progn) (local-ref body) (local-ref environment) (call 2) (return-single)
+  mismatch
+  (global-ref argument-count-error) (argument-ref 0) (call 1) (return-single))
+
+;;; Takes no arguments: called with one, it traps with code 6.
+(function argument-count-error (:arguments (0 0))
+  (push-nil) (return-single))
+
+;;; The code of every interpreted function: it collects its arguments into a
+;;; list and applies the interpreter.
+(code trampoline-code
+  (global-ref apply-interpreted) (push-function) (rest-list 0) (call 2) (return-single))
+
+;;; Primitives: the functions of the seed's language.
+
+(primitive "EVAL" 1 (global-ref eval) (argument-ref 0) (push-nil) (call 2))
+(primitive "READ" 0 (global-ref read) (call 0))
+(primitive "INTERN" 1 (global-ref intern) (argument-ref 0) (call 1))
+(primitive "%SET-MACRO" 2
+  (argument-ref 0) (argument-ref 1) (cons) (global-ref macro-table) (cons)
+  (global-set macro-table) (argument-ref 0))
+(primitive "%SET-TRAP-HANDLER" 1 (argument-ref 0) (global-set 0) (argument-ref 0))
+(primitive "%END-OF-INPUT-P" 1 (argument-ref 0) (push-unbound) (eq))
+;;; The reader of Core reads through the buffer of the seed, and replaces the
+;;; symbol table of the seed with packages.
+(primitive "%READ-OCTET" 0 (global-ref read-char) (call 0))
+(primitive "%UNREAD-OCTET" 1 (argument-ref 0) (global-set unread-char) (argument-ref 0))
+(primitive "%SYMBOL-TABLE" 0 (global-ref symbol-table))
+;;; Discards the input buffered and put back, as a program started from an
+;;; image does, whose buffer holds the input of the program that saved it.
+(primitive "%DISCARD-INPUT" 0
+  (global-ref buffer-end) (global-set buffer-position)
+  (push-fixnum -2) (global-set unread-char) (push-nil))
+(primitive "%MAKE-FUNCTION" 1 (argument-ref 0) (make-closure 0))
+(primitive "APPLY" 2 (argument-ref 0) (argument-ref 1) (apply-list))
+(primitive "CONS" 2 (argument-ref 0) (argument-ref 1) (cons))
+(primitive "CAR" 1 (argument-ref 0) (car))
+(primitive "CDR" 1 (argument-ref 0) (cdr))
+(primitive "RPLACA" 2 (argument-ref 0) (argument-ref 1) (set-car) (drop) (argument-ref 0))
+(primitive "RPLACD" 2 (argument-ref 0) (argument-ref 1) (set-cdr) (drop) (argument-ref 0))
+(primitive "EQ" 2 (argument-ref 0) (argument-ref 1) (eq))
+(primitive "%FIXNUM-ADD" 2 (argument-ref 0) (argument-ref 1) (fixnum-add))
+(primitive "%FIXNUM-SUB" 2 (argument-ref 0) (argument-ref 1) (fixnum-sub))
+(primitive "%FIXNUM-MUL" 2 (argument-ref 0) (argument-ref 1) (fixnum-mul))
+(primitive "%FIXNUM-QUOTIENT" 2 (argument-ref 0) (argument-ref 1) (fixnum-truncate) (drop))
+(primitive "%FIXNUM-REMAINDER" 2 (argument-ref 0) (argument-ref 1) (fixnum-truncate) (swap) (drop))
+(primitive "%FIXNUM-LESS" 2 (argument-ref 0) (argument-ref 1) (fixnum-lt-s))
+(primitive "%FIXNUM-LESS-EQUAL" 2 (argument-ref 0) (argument-ref 1) (fixnum-le-s))
+(primitive "%FIXNUM-EQUAL" 2 (argument-ref 0) (argument-ref 1) (fixnum-eq))
+(primitive "%FIXNUM-LOGAND" 2 (argument-ref 0) (argument-ref 1) (fixnum-log-and))
+(primitive "%FIXNUM-LOGIOR" 2 (argument-ref 0) (argument-ref 1) (fixnum-log-or))
+(primitive "%FIXNUM-LOGXOR" 2 (argument-ref 0) (argument-ref 1) (fixnum-log-xor))
+(primitive "%FIXNUM-SHIFT" 2 (argument-ref 0) (argument-ref 1) (fixnum-shift))
+(primitive "%TAG-OF" 1 (argument-ref 0) (tag-of))
+(primitive "%WIDETAG-OF" 1 (argument-ref 0) (widetag-of))
+(primitive "%ALLOCATE-OBJECT" 3 (argument-ref 0) (argument-ref 1) (argument-ref 2) (allocate-object))
+(primitive "%OBJECT-REF" 2 (argument-ref 0) (argument-ref 1) (object-ref))
+(primitive "%OBJECT-SET" 3 (argument-ref 0) (argument-ref 1) (argument-ref 2) (object-set))
+(primitive "%OBJECT-SIZE" 1 (argument-ref 0) (object-size) (drop))
+(primitive "%OBJECT-BOXED-SIZE" 1 (argument-ref 0) (object-size) (swap) (drop))
+(primitive "%RAW-REF8" 2 (argument-ref 0) (argument-ref 1) (raw-ref8))
+(primitive "%RAW-SET8" 3 (argument-ref 0) (argument-ref 1) (argument-ref 2) (raw-set8))
+(primitive "%RAW-REF32" 2 (argument-ref 0) (argument-ref 1) (raw-ref32))
+(primitive "%RAW-SET32" 3 (argument-ref 0) (argument-ref 1) (argument-ref 2) (raw-set32))
+(primitive "%MAKE-CHARACTER" 1 (argument-ref 0) (make-character))
+(primitive "%CHARACTER-CODE" 1 (argument-ref 0) (character-code))
+(primitive "%MAKE-CODE" 2 (argument-ref 0) (argument-ref 1) (make-code))
+(primitive "%SYMBOL-VALUE" 1 (argument-ref 0) (symbol-value))
+(primitive "%SET-SYMBOL-VALUE" 2 (argument-ref 0) (argument-ref 1) (set-symbol-value))
+(primitive "%WRITE-OCTETS" 4
+  (argument-ref 0) (argument-ref 1) (argument-ref 2) (argument-ref 3) (write-octets))
+(primitive "%READ-OCTETS" 4
+  (argument-ref 0) (argument-ref 1) (argument-ref 2) (argument-ref 3) (read-octets))
+(primitive "%OPEN-FILE" 3 (argument-ref 0) (argument-ref 1) (argument-ref 2) (open-file))
+(primitive "%CLOSE-FILE" 1 (argument-ref 0) (close-file))
+(primitive "%HALT" 1 (argument-ref 0) (halt))
+(primitive "%COLLECT-GARBAGE" 0 (collect))
+(primitive "%DOUBLE-FROM-FIXNUM" 1 (argument-ref 0) (double-from-fixnum))
+(primitive "%DOUBLE-TRUNCATE" 1 (argument-ref 0) (double-truncate))
+(primitive "%DOUBLE-ADD" 2 (argument-ref 0) (argument-ref 1) (double-fadd))
+(primitive "%DOUBLE-SUB" 2 (argument-ref 0) (argument-ref 1) (double-fsub))
+(primitive "%DOUBLE-MUL" 2 (argument-ref 0) (argument-ref 1) (double-fmul))
+(primitive "%DOUBLE-DIV" 2 (argument-ref 0) (argument-ref 1) (double-fdiv))
+(primitive "%DOUBLE-SQRT" 1 (argument-ref 0) (double-sqrt))
+(primitive "%DOUBLE-LESS" 2 (argument-ref 0) (argument-ref 1) (double-flt))
+(primitive "%DOUBLE-LESS-EQUAL" 2 (argument-ref 0) (argument-ref 1) (double-fle))
+(primitive "%DOUBLE-EQUAL" 2 (argument-ref 0) (argument-ref 1) (double-feq))
+(primitive "%DOUBLE-HIGH-BITS" 1 (argument-ref 0) (double-bits) (drop))
+(primitive "%DOUBLE-LOW-BITS" 1 (argument-ref 0) (double-bits) (swap) (drop))
+(primitive "%DOUBLE-FROM-BITS" 2 (argument-ref 0) (argument-ref 1) (double-from-bits))
+
+;;; Start: the symbol table, the buffers, the symbols of the special forms,
+;;; the primitives; then read and evaluate forms until the end of input.
+
+(start
+  (push-nil) (push-fixnum 0) (literal "NIL") (object-set) (drop)
+  (push-t) (push-fixnum 0) (literal "T") (object-set) (drop)
+  (push-nil) (push-t) (push-nil) (cons) (cons) (global-set symbol-table)
+  (push-nil) (global-set macro-table)
+  (push-fixnum 63) (push-fixnum 1) (push-fixnum 8193) (allocate-object)
+  (dup) (push-fixnum 0) (push-fixnum 65536) (object-set) (drop) (global-set buffer)
+  (push-fixnum 63) (push-fixnum 1) (push-fixnum 8193) (allocate-object)
+  (dup) (push-fixnum 0) (push-fixnum 65536) (object-set) (drop) (global-set token-buffer)
+  (push-fixnum 0) (global-set buffer-position) (push-fixnum 0) (global-set buffer-end)
+  (push-fixnum -2) (global-set unread-char)
+  (global-ref intern) (literal "QUOTE") (call 1) (global-set quote-symbol)
+  (global-ref intern) (literal "IF") (call 1) (global-set if-symbol)
+  (global-ref intern) (literal "PROGN") (call 1) (global-set progn-symbol)
+  (global-ref intern) (literal "SETQ") (call 1) (global-set setq-symbol)
+  (global-ref intern) (literal "LAMBDA") (call 1) (global-set lambda-symbol)
+  (global-ref intern) (literal "FUNCTION") (call 1) (global-set function-symbol)
+  (global-ref intern) (literal "&REST") (call 1) (global-set rest-symbol)
+  (global-ref intern) (literal "QUASIQUOTE") (call 1) (global-set quasiquote-symbol)
+  (global-ref intern) (literal "UNQUOTE") (call 1) (global-set unquote-symbol)
+  (global-ref intern) (literal "UNQUOTE-SPLICING") (call 1) (global-set unquote-splicing-symbol)
+  (install-primitives)
+  loop
+  (global-ref eval) (global-ref read) (call 0)
+  (dup) (push-unbound) (eq) (jump-if-not-nil end)
+  (push-nil) (call 2) (drop)
+  (jump loop)
+  end
+  (drop) (drop) (push-fixnum 0) (halt))

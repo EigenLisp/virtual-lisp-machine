@@ -1,0 +1,316 @@
+;;;; tests.lisp
+;;;; Tests of the EigenLisp VLM: programs assembled for the VLM and run on its
+;;;; kernel, built for the host.
+;;;;
+;;;; Copyright (c) 2026 The EigenLisp Contributors. MIT License.
+
+(in-package #:eigl-vlm-test)
+
+(defvar *kernel* nil
+  "The kernel built for the tests.")
+
+(defun kernel ()
+  "Return the kernel, building it on first use."
+  (or *kernel*
+      (setf *kernel*
+            (build-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory))))))
+
+(defun run (program)
+  "Assemble and run PROGRAM. Return its output, error output and exit status."
+  (run-program (kernel) (assemble-program program)))
+
+(defun status (program)
+  "Return the exit status of PROGRAM."
+  (nth-value 2 (run program)))
+
+(defun test-arithmetic ()
+  "Fixnum arithmetic."
+  (check "6 times 7 is 42"
+         (= 42 (status '((push-fixnum 6) (push-fixnum 7) (fixnum-mul) (halt)))))
+  (check "100 minus 58 is 42"
+         (= 42 (status '((push-fixnum 100) (push-fixnum 58) (fixnum-sub) (halt)))))
+  (check "truncate 47 by 10 leaves 7"
+         (= 7 (status '((push-fixnum 47) (push-fixnum 10) (fixnum-truncate) (halt)))))
+  (check "a left shift by 3 of 5 is 40"
+         (= 40 (status '((push-fixnum 5) (push-fixnum 3) (fixnum-shift) (halt)))))
+  (check "a right shift by 2 of -8 is -2"
+         (= 254 (status '((push-fixnum -8) (push-fixnum -2) (fixnum-shift) (halt))))))
+(register-test 'test-arithmetic)
+
+(defun test-calls ()
+  "Calls, recursion and returns: the sum of 1 to 10."
+  (check "the recursive sum of 1 to 10 is 55"
+         (= 55 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil recursive)
+                         (push-function) (push-fixnum 10) (call 1) (halt)
+                         recursive
+                         (check-arguments 1 1)
+                         (argument-ref 0) (push-fixnum 0) (fixnum-eq) (jump-if-nil step)
+                         (push-fixnum 0) (return-single)
+                         step
+                         (argument-ref 0)
+                         (push-function) (argument-ref 0) (push-fixnum 1) (fixnum-sub) (call 1)
+                         (fixnum-add) (return-single)))))
+  (check "a tail-recursive loop of 100000 calls returns 3"
+         (= 3 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil looping)
+                        (push-function) (push-fixnum 100000) (call 1) (halt)
+                        looping
+                        (argument-ref 0) (push-fixnum 0) (fixnum-eq) (jump-if-nil again)
+                        (push-fixnum 3) (return-single)
+                        again
+                        (push-function) (argument-ref 0) (push-fixnum 1) (fixnum-sub)
+                        (tail-call 1))))))
+(register-test 'test-calls)
+
+(defun test-multiple-values ()
+  "Values made from a list."
+  (check "VALUES-LIST of (1 2) makes two values"
+         (= 2 (status '((push-fixnum 1) (push-fixnum 2) (push-nil) (cons) (cons)
+                        (values-list) (push-values) (halt)))))
+  (check "VALUES-LIST of NIL makes no values, and pushes NIL"
+         (= 0 (status '((push-nil) (values-list) (push-values) (halt))))))
+(register-test 'test-multiple-values)
+
+(defun test-closures ()
+  "A closure over a value adds it to its argument."
+  (check "a closure over 40 applied to 2 is 42"
+         (= 42 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil closure)
+                         (push-function) (push-fixnum 0) (object-ref)
+                         (push-fixnum 40) (make-closure 1)
+                         (push-fixnum 2) (call 1) (halt)
+                         closure
+                         (closure-ref 0) (argument-ref 0) (fixnum-add) (return-single))))))
+(register-test 'test-closures)
+
+(defun test-collection ()
+  "A list survives many collections and keeps its contents."
+  (check "the sum of a list of 1 to 1000 after 6000000 conses is 500500 (20 modulo 256)"
+         (= 20 (status '((allocate-locals 2)
+                         (push-nil) (local-set 0)
+                         (push-fixnum 1000) (local-set 1)
+                         build
+                         (local-ref 1) (local-ref 0) (cons) (local-set 0)
+                         (local-ref 1) (push-fixnum 1) (fixnum-sub) (dup) (local-set 1)
+                         (push-fixnum 0) (fixnum-eq) (jump-if-nil build)
+                         (push-fixnum 6000000) (local-set 1)
+                         churn
+                         (push-nil) (push-nil) (cons) (drop)
+                         (local-ref 1) (push-fixnum 1) (fixnum-sub) (dup) (local-set 1)
+                         (push-fixnum 0) (fixnum-eq) (jump-if-nil churn)
+                         (collect) (drop)
+                         (push-fixnum 0) (local-set 1)
+                         sum
+                         (local-ref 0) (jump-if-nil done)
+                         (local-ref 1) (local-ref 0) (car) (fixnum-add) (local-set 1)
+                         (local-ref 0) (cdr) (local-set 0)
+                         (jump sum)
+                         done
+                         (local-ref 1) (halt))))))
+(register-test 'test-collection)
+
+(defun test-dynamic-environment ()
+  "Special binding, catch and throw, and cleanups."
+  (check "a bound symbol has its value, and NIL after unbinding"
+         (= 5 (status '((push-fixnum 15) (push-fixnum 5) (push-fixnum 5) (allocate-object)
+                        (dup) (global-set 1)
+                        (push-fixnum 5) (bind)
+                        (global-ref 1) (symbol-value)
+                        (unbind 1)
+                        (global-ref 1) (symbol-value) (jump-if-not-nil wrong)
+                        (halt)
+                        wrong (push-fixnum 1) (halt)))))
+  (check "throw transfers its value to the catch"
+         (= 99 (status '((push-fixnum 7) (catch-open handler)
+                         (push-fixnum 7) (push-fixnum 99) (throw)
+                         (push-fixnum 1) (halt)
+                         handler (halt)))))
+  (check "a throw runs the cleanup on its way"
+         (= 47 (status '((push-fixnum 7) (catch-open handler)
+                         (unwind-protect-open cleanup)
+                         (push-fixnum 7) (push-fixnum 42) (throw)
+                         (push-fixnum 1) (halt)
+                         cleanup
+                         (push-fixnum 5) (global-set 1)
+                         (continue-unwind)
+                         (push-fixnum 2) (halt)
+                         handler
+                         (global-ref 1) (fixnum-add) (halt)))))
+  (check "a cleanup run by a throw may itself exit a cleanup frame normally"
+         (= 47 (status '((push-fixnum 7) (catch-open handler)
+                         (unwind-protect-open cleanup)
+                         (push-fixnum 7) (push-fixnum 42) (throw)
+                         (push-fixnum 1) (halt)
+                         cleanup
+                         (unwind-protect-open inner)
+                         (unwind-protect-close)
+                         inner
+                         (push-fixnum 5) (global-set 1)
+                         (continue-unwind)
+                         (continue-unwind)
+                         (push-fixnum 2) (halt)
+                         handler
+                         (global-ref 1) (fixnum-add) (halt)))))
+  (check "a throw without a catch traps"
+         (= 70 (status '((push-fixnum 7) (push-fixnum 1) (throw) (push-fixnum 0) (halt))))))
+(register-test 'test-dynamic-environment)
+
+(defun test-traps ()
+  "Traps without a handler are fatal; with one, the handler's value replaces
+the result of the instruction."
+  (check "CAR of a fixnum without a handler exits with 70"
+         (= 70 (status '((push-fixnum 1) (car) (halt)))))
+  (check "a handler receives the trap code"
+         (= 2 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil handler)
+                        (push-function) (global-set 0)
+                        (push-fixnum 1) (car) (halt)
+                        handler
+                        (argument-ref 0) (return-single))))))
+(register-test 'test-traps)
+
+(defun test-output ()
+  "Writing an octet vector to standard output."
+  (check "the kernel writes hi"
+         (string= (format nil "hi~%")
+                  (run '((push-fixnum 63) (push-fixnum 1) (push-fixnum 2) (allocate-object)
+                         (dup) (push-fixnum 0) (push-fixnum 3) (object-set) (drop)
+                         (dup) (push-fixnum 0) (push-fixnum 104) (raw-set8) (drop)
+                         (dup) (push-fixnum 1) (push-fixnum 105) (raw-set8) (drop)
+                         (dup) (push-fixnum 2) (push-fixnum 10) (raw-set8) (drop)
+                         (global-set 1)
+                         (push-fixnum 1) (global-ref 1) (push-fixnum 0) (push-fixnum 3)
+                         (write-octets) (drop)
+                         (push-fixnum 0) (halt))))))
+(register-test 'test-output)
+
+(defun test-doubles ()
+  "Double-float arithmetic, conversion and comparison."
+  (check "1.5 plus 2.25 times 4 truncates to 15"
+         ;; (1.5 + 2.25) * 4 = 15.0
+         (= 15 (status '((push-fixnum 3) (double-from-fixnum) (push-fixnum 2) (double-from-fixnum)
+                         (double-fdiv)
+                         (push-fixnum 9) (double-from-fixnum) (push-fixnum 4) (double-from-fixnum)
+                         (double-fdiv)
+                         (double-fadd)
+                         (push-fixnum 4) (double-from-fixnum) (double-fmul)
+                         (double-truncate) (halt)))))
+  (check "the square root of 1764 is 42"
+         (= 42 (status '((push-fixnum 1764) (double-from-fixnum) (double-sqrt)
+                         (double-truncate) (halt)))))
+  (check "1.0 is less than 2.0"
+         (= 1 (status '((push-fixnum 1) (double-from-fixnum) (push-fixnum 2) (double-from-fixnum)
+                        (double-flt) (jump-if-nil wrong) (push-fixnum 1) (halt)
+                        wrong (push-fixnum 0) (halt)))))
+  (check "the high bits of 1.0 begin with #x3F"
+         (= #x3F (status (quote ((push-fixnum 1) (double-from-fixnum) (double-bits)
+                                 (drop) (push-fixnum -24) (fixnum-shift) (halt))))))
+  (check "bits round-trip through a double float"
+         (= #x3F (status '((push-fixnum #x3FF00000) (push-fixnum 0) (double-from-bits)
+                           (double-bits) (drop) (push-fixnum -24) (fixnum-shift) (halt)))))
+  (check "an operand that is not a double float traps"
+         (= 70 (status '((push-fixnum 1) (push-fixnum 2) (double-fadd) (halt))))))
+(register-test 'test-doubles)
+
+(defun test-literals-and-dynamic-calls ()
+  "Literal octets and strings, calls with a computed count, and APPLY-LIST."
+  (check "a literal octet vector is written out"
+         (string= (format nil "seed~%")
+                  (run '((push-fixnum 1) (literal-octets text 5) (push-fixnum 0) (push-fixnum 5)
+                         (write-octets) (drop) (push-fixnum 0) (halt)
+                         text (:octets "seed" 10)))))
+  (check "a literal string holds its characters"
+         (= 101 (status '((literal-string text 4) (push-fixnum 1) (raw-ref32) (halt)
+                          text (:octets "seed")))))
+  (check "a call with a computed count passes its arguments"
+         (= 9 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil callee)
+                        (push-function) (push-fixnum 4) (push-fixnum 5) (push-fixnum 2)
+                        (call-dynamic) (halt)
+                        callee
+                        (argument-ref 0) (argument-ref 1) (fixnum-add) (return-single)))))
+  (check "APPLY-LIST spreads a list of arguments"
+         (= 9 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil callee)
+                        (push-function)
+                        (push-fixnum 4) (push-fixnum 5) (push-nil) (cons) (cons)
+                        (apply-list) (halt)
+                        callee
+                        (argument-ref 0) (argument-ref 1) (fixnum-add) (return-single))))))
+(register-test 'test-literals-and-dynamic-calls)
+
+(defun test-built-in-seed ()
+  "A kernel built with a seed runs it without reading standard input."
+  (let* ((seed (assemble-program '((push-fixnum 33) (halt))))
+         (kernel (build-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory))
+                            :name "seeded" :seed seed)))
+    (check "the built-in seed runs"
+           (= 33 (nth-value 2 (run-program kernel #()))))))
+(register-test 'test-built-in-seed)
+
+(defun test-stack-exhaustion ()
+  "Unbounded recursion exhausts the object stack and is fatal, not silent."
+  (check "unbounded recursion exits with 70"
+         (= 70 (status '((push-function) (call 0))))))
+(register-test 'test-stack-exhaustion)
+
+(defvar *seeded-kernel* nil
+  "The kernel built with the seed, for the tests.")
+
+(defun seeded-kernel ()
+  "Return the kernel with the seed, building it on first use."
+  (or *seeded-kernel*
+      (setf *seeded-kernel*
+            (build-seeded-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory))))))
+
+(defun run-seed-file (name)
+  "Run the seed test file NAME on the seeded kernel. Return its output, error
+output and exit status."
+  (uiop:run-program (list (namestring (seeded-kernel)))
+                    :input (resource (format nil "test/seed/~A" name))
+                    :output :string :error-output :string :ignore-error-status t))
+
+(defun test-seed ()
+  "The seed reads and evaluates forms from standard input."
+  (check "closures, recursion, macros, &rest and APPLY"
+         (= 42 (nth-value 2 (run-seed-file "closures-and-macros.lisp"))))
+  (multiple-value-bind (output error-output status) (run-seed-file "strings-and-output.lisp")
+    (declare (ignore error-output))
+    (check "a string is copied into octets and written out"
+           (string= output (format nil "Hello, EigenLisp~%")))
+    (check "#\\A reads as the character of code 65" (= 65 status)))
+  (check "recursion 200000 deep, and a collection"
+         (= 2 (nth-value 2 (run-seed-file "deep-recursion.lisp"))))
+  (check "an interpreted function called with too many arguments traps with code 6"
+         (= 6 (nth-value 2 (run-seed-file "argument-counts.lisp"))))
+  (check "%READ-OCTET reads the input after a form, and %UNREAD-OCTET puts an octet back"
+         (= 65 (nth-value 2 (run-seed-file "read-octets.lisp"))))
+  (check "%DISCARD-INPUT drops the buffered input"
+         (= 0 (nth-value 2 (run-seed-file "discard-input.lisp")))))
+(register-test 'test-seed)
+
+(defun test-images ()
+  "A program saves an image, and the kernel starts from it."
+  (let* ((directory (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory)))
+         (image (namestring (merge-pathnames "test.image" directory)))
+         (program `((global-ref 1) (jump-if-not-nil restarted)
+                    (push-fixnum 5) (global-set 1)
+                    (push-function) (literal-octets path ,(+ (length image) 1)) (save-image)
+                    (jump-if-nil failed)
+                    (push-fixnum 0) (halt)
+                    failed (push-fixnum 1) (halt)
+                    restarted (global-ref 1) (push-fixnum 37) (fixnum-add) (halt)
+                    path (:octets ,image 0))))
+    (ensure-directories-exist directory)
+    (check "a program saves an image" (= 0 (status program)))
+    (check "the kernel starts from the image, with its globals"
+           (= 42 (nth-value 2 (uiop:run-program (list (namestring (kernel)) image)
+                                                :ignore-error-status t))))
+    (check "a kernel whose data lie elsewhere relocates the image"
+           (= 42 (nth-value 2 (uiop:run-program (list (namestring (seeded-kernel)) image)
+                                                :ignore-error-status t))))
+    (check "the kernel refuses a file that is not an image"
+           (search "trap 16"
+                   (nth-value 1 (uiop:run-program (list (namestring (kernel))
+                                                        (namestring (resource "test/tests.lisp")))
+                                                  :error-output :string :ignore-error-status t))))
+    (check "the kernel stops when it cannot open the image"
+           (search "trap 15"
+                   (nth-value 1 (uiop:run-program (list (namestring (kernel)) "/nonexistent.image")
+                                                  :error-output :string :ignore-error-status t))))))
+(register-test 'test-images)
