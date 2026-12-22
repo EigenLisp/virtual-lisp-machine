@@ -115,16 +115,20 @@
     (store w64 (add w64 base (constant w64 40)) nil-value)
     (return (constant w64 0))))
 
-;;; Reads the program from standard input into a new code object, and pushes a
-;;; function of that code with no environment.
+;;; Loads the program into a new code object, and pushes a function of that
+;;; code with no environment. The program is the seed built into the kernel:
+;;; the data SEED, a length in octets followed by the octets. A kernel built
+;;; without a seed (length zero) reads the program from standard input.
 (routine load-program ()
   :action
   (let ((buffer (address to-space))
-        (length (constant w64 0)))
-    (loop (let ((count (system-call 0 (constant w64 0) (add w64 buffer length)
-                                    (constant w64 65536))))
-            (if (le-s w64 count (constant w64 0)) (exit))
-            (set length (add w64 length count))))
+        (length (load w64 (address seed))))
+    (if (ne w64 length (constant w64 0))
+        (set buffer (add w64 (address seed) (constant w64 8)))
+        (loop (let ((count (system-call 0 (constant w64 0) (add w64 buffer length)
+                                        (constant w64 65536))))
+                (if (le-s w64 count (constant w64 0)) (exit))
+                (set length (add w64 length count)))))
     ;; The code object is kept on the stack while the function is allocated.
     (push stack (call make-code-from length buffer))
     (let ((closure (call allocate (constant w64 24))))
@@ -1252,3 +1256,75 @@
             (push stack (call box-double
                               (or w64 (shl w64 high (constant w64 32))
                                   (and w64 low (constant w64 4294967295)))))))
+
+;;; Literals and dynamic calls
+
+;;; Returns the base of a new object with WIDETAG, one boxed slot holding the
+;;; fixnum COUNT, and room for COUNT elements of SIZE octets.
+(routine allocate-sequence ((widetag w64) (count w64) (size w64))
+  :action
+  (let ((words (add w64 (shr w64 (add w64 (mul w64 count size) (constant w64 7)) (constant w64 3))
+                    (constant w64 1))))
+    (let ((base (call allocate (shl w64 (add w64 words (constant w64 1)) (constant w64 3)))))
+      (store w64 base (or w64 (shl w64 words (constant w64 32))
+                          (or w64 (constant w64 256) widetag)))
+      (store w64 (add w64 base (constant w64 8)) (shl w64 count (constant w64 1)))
+      (return base))))
+
+;;; Pushes a new string of LENGTH characters, from the octets at OFFSET from
+;;; the end of this instruction (one character per octet).
+(rule literal-string ((offset offset32) (length index16))
+  :image ((opcode #x90) (offset 32) (length 16))
+  :action (let ((base (call allocate-sequence (constant w64 47) length (constant w64 4)))
+                (index (constant w64 0)))
+            ;; The source is computed after allocation, which may move the code.
+            (loop (if (eq w64 index length) (exit))
+                  (store w32 (add w64 (add w64 base (constant w64 16)) (shl w64 index (constant w64 2)))
+                         (load w8 (add w64 (add w64 (add w64 pc (constant w64 7)) offset) index)))
+                  (set index (add w64 index (constant w64 1))))
+            (push stack (add w64 base (constant w64 9)))))
+
+;;; Pushes a new octet vector of LENGTH octets, from the octets at OFFSET from
+;;; the end of this instruction.
+(rule literal-octets ((offset offset32) (length index16))
+  :image ((opcode #x91) (offset 32) (length 16))
+  :action (let ((base (call allocate-sequence (constant w64 63) length (constant w64 1)))
+                (index (constant w64 0)))
+            (loop (if (eq w64 index length) (exit))
+                  (store w8 (add w64 (add w64 base (constant w64 16)) index)
+                         (load w8 (add w64 (add w64 (add w64 pc (constant w64 7)) offset) index)))
+                  (set index (add w64 index (constant w64 1))))
+            (push stack (add w64 base (constant w64 9)))))
+
+;;; Pops a count (a fixnum) and calls the function below that many arguments.
+(rule call-dynamic ()
+  :image ((opcode #x92))
+  :action (let ((count (sar w64 (pop stack) (constant w64 1))))
+            (let ((callee (peek stack count)))
+              (if (ne w64 (and w64 callee (constant w64 15)) (constant w64 5))
+                  (seq (set stack (add w64 stack (shl w64 (add w64 count (constant w64 1))
+                                                       (constant w64 3))))
+                       (call trap (constant w64 5) callee (constant w64 1))
+                       (dispatch))
+                  (seq (call enter-function count
+                             (sub w64 (add w64 pc (constant w64 1)) (call code-bytes function)))
+                       (dispatch))))))
+
+;;; Pops a list of arguments and calls the function below it with them.
+(rule apply-list ()
+  :image ((opcode #x93))
+  :action (let ((list (pop stack))
+                (count (constant w64 0)))
+            (loop (if (ne w64 (and w64 list (constant w64 15)) (constant w64 3)) (exit))
+                  (push stack (load w64 (sub w64 list (constant w64 3))))
+                  (set list (load w64 (add w64 list (constant w64 5))))
+                  (set count (add w64 count (constant w64 1))))
+            (let ((callee (peek stack count)))
+              (if (ne w64 (and w64 callee (constant w64 15)) (constant w64 5))
+                  (seq (set stack (add w64 stack (shl w64 (add w64 count (constant w64 1))
+                                                       (constant w64 3))))
+                       (call trap (constant w64 5) callee (constant w64 1))
+                       (dispatch))
+                  (seq (call enter-function count
+                             (sub w64 (add w64 pc (constant w64 1)) (call code-bytes function)))
+                       (dispatch))))))
