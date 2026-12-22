@@ -1,10 +1,31 @@
 ;;;; tests.lisp
 ;;;; Tests of the EigenLisp VLM: programs assembled for the VLM and run on its
-;;;; kernel, built for the host.
+;;;; kernel, built for the host. When the environment variable EIGL_VLM_OS is
+;;;; "windows", the kernel is built for Windows and run under Wine: the command
+;;;; in the environment variable EIGL_WINE, or wine.
 ;;;;
 ;;;; Copyright (c) 2026 The EigenLisp Contributors. MIT License.
 
 (in-package #:eigl-vlm-test)
+
+(defvar *os*
+  (if (string-equal (or (uiop:getenv "EIGL_VLM_OS") "") "windows") :windows :linux)
+  "The operating system the kernels of the tests are built for.")
+
+(defun windows-p () (eq *os* :windows))
+
+(defun runner ()
+  "The command that runs a kernel of the tests: Wine for Windows, or none."
+  (if (windows-p) (list (or (uiop:getenv "EIGL_WINE") "wine")) '()))
+
+(defun kernel-command (kernel &rest arguments)
+  "The command that runs KERNEL with ARGUMENTS."
+  (append (runner) (list (namestring kernel)) arguments))
+
+(defun host-path (path)
+  "PATH, a path of the host of the tests, as the kernel names it: under Wine,
+on the drive Z:, which is the root of the file system."
+  (if (windows-p) (concatenate 'string "Z:" (namestring path)) (namestring path)))
 
 (defvar *kernel* nil
   "The kernel built for the tests.")
@@ -13,11 +34,11 @@
   "Return the kernel, building it on first use."
   (or *kernel*
       (setf *kernel*
-            (build-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory))))))
+            (build-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory)) :os *os*))))
 
 (defun run (program)
   "Assemble and run PROGRAM. Return its output, error output and exit status."
-  (run-program (kernel) (assemble-program program)))
+  (run-program (kernel) (assemble-program program) :runner (runner)))
 
 (defun status (program)
   "Return the exit status of PROGRAM."
@@ -238,9 +259,9 @@ the result of the instruction."
   "A kernel built with a seed runs it without reading standard input."
   (let* ((seed (assemble-program '((push-fixnum 33) (halt))))
          (kernel (build-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory))
-                            :name "seeded" :seed seed)))
+                            :name "seeded" :seed seed :os *os*)))
     (check "the built-in seed runs"
-           (= 33 (nth-value 2 (run-program kernel #()))))))
+           (= 33 (nth-value 2 (run-program kernel #() :runner (runner)))))))
 (register-test 'test-built-in-seed)
 
 (defun test-stack-exhaustion ()
@@ -256,12 +277,12 @@ the result of the instruction."
   "Return the kernel with the seed, building it on first use."
   (or *seeded-kernel*
       (setf *seeded-kernel*
-            (build-seeded-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory))))))
+            (build-seeded-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory)) :os *os*))))
 
 (defun run-seed-file (name)
   "Run the seed test file NAME on the seeded kernel. Return its output, error
 output and exit status."
-  (uiop:run-program (list (namestring (seeded-kernel)))
+  (uiop:run-program (kernel-command (seeded-kernel))
                     :input (resource (format nil "test/seed/~A" name))
                     :output :string :error-output :string :ignore-error-status t))
 
@@ -287,7 +308,7 @@ output and exit status."
 (defun test-images ()
   "A program saves an image, and the kernel starts from it."
   (let* ((directory (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory)))
-         (image (namestring (merge-pathnames "test.image" directory)))
+         (image (host-path (merge-pathnames "test.image" directory)))
          (program `((global-ref 1) (jump-if-not-nil restarted)
                     (push-fixnum 5) (global-set 1)
                     (push-function) (literal-octets path ,(+ (length image) 1)) (save-image)
@@ -299,26 +320,44 @@ output and exit status."
     (ensure-directories-exist directory)
     (check "a program saves an image" (= 0 (status program)))
     (check "the kernel starts from the image, with its globals"
-           (= 42 (nth-value 2 (uiop:run-program (list (namestring (kernel)) image)
+           (= 42 (nth-value 2 (uiop:run-program (kernel-command (kernel) image)
                                                 :ignore-error-status t))))
     (check "a kernel whose data lie elsewhere relocates the image"
-           (= 42 (nth-value 2 (uiop:run-program (list (namestring (seeded-kernel)) image)
+           (= 42 (nth-value 2 (uiop:run-program (kernel-command (seeded-kernel) image)
                                                 :ignore-error-status t))))
     (check "the kernel refuses a file that is not an image"
            (search "trap 16"
-                   (nth-value 1 (uiop:run-program (list (namestring (kernel))
-                                                        (namestring (resource "test/tests.lisp")))
+                   (nth-value 1 (uiop:run-program (kernel-command (kernel) (host-path (resource "test/tests.lisp")))
                                                   :error-output :string :ignore-error-status t))))
     (check "the kernel stops when it cannot open the image"
            (search "trap 15"
-                   (nth-value 1 (uiop:run-program (list (namestring (kernel)) "/nonexistent.image")
+                   (nth-value 1 (uiop:run-program (kernel-command (kernel) (host-path "/nonexistent.image"))
                                                   :error-output :string :ignore-error-status t))))))
 (register-test 'test-images)
 
 
+(defun spawn-program ()
+  "A program that runs a shell, which exits with 5, and halts with the status
+of the shell: /bin/sh -c \"exit 5\" on Linux, cmd.exe /c \"exit 5\" on Windows."
+  (let ((shell (if (windows-p) "C:\\windows\\system32\\cmd.exe" "/bin/sh"))
+        (option (if (windows-p) "/c" "-c")))
+    `(;; The arguments: a simple vector of three paths.
+      (push-fixnum 31) (push-fixnum 4) (push-fixnum 4) (allocate-object) (global-set 1)
+      (global-ref 1) (push-fixnum 0) (push-fixnum 3) (object-set) (drop)
+      (global-ref 1) (push-fixnum 1) (literal-octets sh ,(+ (length shell) 1)) (object-set) (drop)
+      (global-ref 1) (push-fixnum 2) (literal-octets c 3) (object-set) (drop)
+      (global-ref 1) (push-fixnum 3) (literal-octets exit 7) (object-set) (drop)
+      (push-fixnum 31) (push-fixnum 1) (push-fixnum 1) (allocate-object) (global-set 2)
+      (global-ref 2) (push-fixnum 0) (push-fixnum 0) (object-set) (drop)
+      (literal-octets sh ,(+ (length shell) 1)) (global-ref 1) (global-ref 2)
+      (push-fixnum -1) (push-fixnum -1) (push-fixnum -1) (spawn)
+      (wait-process) (halt)
+      sh (:octets ,shell 0) c (:octets ,option 0) exit (:octets "exit 5" 0))))
+
 (defun test-system-interface ()
-  "The instructions of the system interface, through the layer of Linux."
-  (let ((path (namestring (merge-pathnames "eigl-vlm-test/file.bin" (uiop:temporary-directory)))))
+  "The instructions of the system interface, through the layer of the operating
+system of the tests."
+  (let ((path (host-path (merge-pathnames "eigl-vlm-test/file.bin" (uiop:temporary-directory)))))
     (check "a file is written, its status read, and the file deleted"
            (= 3 (status `((literal-octets path ,(+ (length path) 1)) (dup) (global-set 1)
                           (push-fixnum 14) (open-file) (global-set 2)
@@ -336,20 +375,10 @@ output and exit status."
                         (jump-if-nil zero) (push-fixnum 1) (halt) zero (push-fixnum 0) (halt)))))
   (check "a kernel run without arguments has one argument, its own path"
          (= 1 (status '((process-argument-count) (halt)))))
-  (check "the host is Linux" (= 0 (status '((host-system) (halt)))))
+  (check "the host is named by its number"
+         (= (if (windows-p) 1 0) (status '((host-system) (halt)))))
   (check "a spawned shell exits with 5, and the parent waits for it"
-         (= 5 (status '(;; The arguments: a simple vector of three paths.
-                        (push-fixnum 31) (push-fixnum 4) (push-fixnum 4) (allocate-object) (global-set 1)
-                        (global-ref 1) (push-fixnum 0) (push-fixnum 3) (object-set) (drop)
-                        (global-ref 1) (push-fixnum 1) (literal-octets sh 8) (object-set) (drop)
-                        (global-ref 1) (push-fixnum 2) (literal-octets c 3) (object-set) (drop)
-                        (global-ref 1) (push-fixnum 3) (literal-octets exit 7) (object-set) (drop)
-                        (push-fixnum 31) (push-fixnum 1) (push-fixnum 1) (allocate-object) (global-set 2)
-                        (global-ref 2) (push-fixnum 0) (push-fixnum 0) (object-set) (drop)
-                        (literal-octets sh 8) (global-ref 1) (global-ref 2)
-                        (push-fixnum -1) (push-fixnum -1) (push-fixnum -1) (spawn)
-                        (wait-process) (halt)
-                        sh (:octets "/bin/sh" 0) c (:octets "-c" 0) exit (:octets "exit 5" 0)))))
+         (= 5 (status (spawn-program))))
   (check "a pipe is made"
          (= 0 (status '((literal-octets pair 16) (make-pipe) (halt)
                         pair (:octets "xxxxxxxxxxxxxxxx")))))

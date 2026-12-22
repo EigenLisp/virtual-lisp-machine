@@ -61,6 +61,7 @@
 (data trap-message :bytes "EigenLisp VLM: unhandled trap ")
 (data digits :reserve 32)
 (data image-header :reserve 64)
+(data image-path :reserve 4096)
 (data pointer-arrays :reserve 49152)
 
 ;;; HEAP-STATE: +0 allocation pointer, +8 allocation limit, +16 base of the
@@ -101,8 +102,11 @@
    ;; With an argument, the kernel starts from the image it names; without,
    ;; from its program.
    (call os-initialize (entry-stack))
-   (if (lt-u w64 (constant w64 1) (load w64 (entry-stack)))
-       (call load-image (load w64 (add w64 (entry-stack) (constant w64 16))))
+   (if (lt-u w64 (constant w64 1) (call os-argument-count))
+       (let ((length (call os-argument (constant w64 1) (address image-path) (constant w64 4095))))
+         (if (lt-u w64 (constant w64 4095) length) (call fatal (constant w64 15)))
+         (store w8 (add w64 (address image-path) length) (constant w64 0))
+         (call load-image (address image-path)))
        (call load-program))
    (call enter-function (constant w64 0) (constant w64 0))
    (dispatch)))
@@ -119,6 +123,11 @@
     (store w64 (add w64 base (constant w64 32)) nil-value)
     (store w64 (add w64 base (constant w64 40)) nil-value)
     (return (constant w64 0))))
+
+;;; Reached by the first octet of an instruction that names none: the kernel
+;;; exits with status 127.
+(routine invalid-instruction ()
+  :action (seq (call os-exit (constant w64 127)) (return (constant w64 0))))
 
 ;;; Loads the program into a new code object, and pushes a function of that
 ;;; code with no environment. The program is the seed built into the kernel:

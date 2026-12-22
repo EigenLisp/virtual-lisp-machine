@@ -60,32 +60,35 @@ the data SEED, and the key of its images."
                     (%key-data-form (logxor (%description-key pathname)
                                             (%description-key layer-pathname)))))))))
 
-(defun host-target ()
-  "Return the expanded target of the host: x86-64 Linux, the only target of
-the proof of concept."
+(defun host-target (&optional (os :linux))
+  "Return the expanded target of x86-64 under the operating system OS, :LINUX
+or :WINDOWS."
   (eigl-metamachine:expand-target
    (eigl-metamachine:read-description
-    (asdf:system-relative-pathname "eigl-metamachine" "targets/x86-64-linux.description"))))
+    (asdf:system-relative-pathname "eigl-metamachine"
+                                   (format nil "targets/x86-64-~(~A~).description" os)))))
 
-(defun build-vlm (directory &key (name "eigl-vlm") seed)
-  "Build the kernel of the VLM for the host into DIRECTORY and return the
-pathname of the executable. SEED, a vector of octets, is the program built
-into the kernel; without it, the kernel reads its program from standard input."
-  (eigl-metamachine:build-kernel (vlm-machine :seed seed) (host-target) directory :name name))
+(defun build-vlm (directory &key (name "eigl-vlm") seed (os :linux))
+  "Build the kernel of the VLM for x86-64 under the operating system OS,
+:LINUX or :WINDOWS, into DIRECTORY and return the pathname of the executable.
+SEED, a vector of octets, is the program built into the kernel; without it, the
+kernel reads its program from standard input."
+  (eigl-metamachine:build-kernel (vlm-machine :seed seed :os os) (host-target os) directory :name name))
 
 (defun assemble-program (program &optional (machine (vlm-machine)))
   "Assemble PROGRAM, a list of instructions and labels of the VLM, into octets."
   (eigl-metamachine:assemble machine program))
 
-(defun run-program (kernel octets)
+(defun run-program (kernel octets &key runner)
   "Run the program OCTETS on the KERNEL executable, which reads it from its
-standard input. Return its standard output, its standard error and its exit
-status."
+standard input. RUNNER, a list of strings, is a command that runs the kernel,
+such as Wine for a kernel for Windows. Return its standard output, its
+standard error and its exit status."
   (uiop:with-temporary-file (:stream stream :pathname pathname
                              :element-type '(unsigned-byte 8))
     (write-sequence octets stream)
     (finish-output stream)
-    (uiop:run-program (list (namestring kernel))
+    (uiop:run-program (append runner (list (namestring kernel)))
                       :input pathname :output :string :error-output :string
                       :ignore-error-status t)))
 
