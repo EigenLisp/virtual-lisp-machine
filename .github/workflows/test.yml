@@ -1,0 +1,47 @@
+# Builds the kernel of the EigenLisp VLM with the EigenLisp Metamachine and
+# runs the tests on it, on SBCL on x86-64 Linux. The repositories are cloned
+# with git directly, since they use SHA-256 object names.
+#
+# Copyright (c) 2026 The EigenLisp Contributors. MIT License.
+
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # The revision of the Metamachine used. The proof of concept of the VLM
+  # depends on that of the Metamachine until both are merged.
+  METAMACHINE_REF: proof-of-concept
+
+jobs:
+  sbcl:
+    name: SBCL on x86-64 Linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the repositories
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git clone -q "$SERVER/$REPOSITORY.git" virtual-lisp-machine
+          git -C virtual-lisp-machine checkout -q "$HEAD"
+          git clone -q -b "$METAMACHINE_REF" "$SERVER/EigenLisp/metamachine.git" metamachine
+      - name: Install SBCL
+        run: sudo apt-get update -q && sudo apt-get install -y -q sbcl
+      - name: Run the tests
+        run: |
+          sbcl --non-interactive \
+               --eval '(require "asdf")' \
+               --eval '(push (truename "metamachine/") asdf:*central-registry*)' \
+               --eval '(push (truename "virtual-lisp-machine/") asdf:*central-registry*)' \
+               --eval '(handler-case (asdf:test-system "eigl-vlm")
+                         (error (condition)
+                           (format t "~&~A~%" condition)
+                           (uiop:quit 1)))'
