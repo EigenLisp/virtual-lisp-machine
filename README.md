@@ -15,9 +15,13 @@ Version 0.1.0 is the proof of concept (see [Decisions](https://github.com/EigenL
 5. fixnum arithmetic, with traps on type errors and overflow;
 6. objects with headers, raw access to their data, and code objects made at run time;
 7. traps, handled by a Lisp function;
-8. file input and output through system calls.
+8. file input and output through system calls;
+9. double floats;
+10. literals of strings and octets, and calls with computed arguments.
 
-The kernel reads the program to run from its standard input.
+## The Seed
+
+The seed, [seed/seed.vasm](seed/seed.vasm), is a reader and an evaluator written in VLM assembly language. `build-seeded-vlm` assembles it and builds it into the kernel, which then reads forms from its standard input and evaluates them: EigenLisp Core is loaded by giving its source to the kernel. The seed's language has the special forms QUOTE, IF, PROGN, SETQ, LAMBDA and FUNCTION, macros, and primitives for the instructions of the VLM. A kernel built without a seed reads a program of VLM instructions from its standard input instead.
 
 ## Building and Testing
 
@@ -25,7 +29,8 @@ The system `eigl-vlm` requires the system `eigl-metamachine` and the GNU assembl
 
 ```lisp
 (asdf:load-system "eigl-vlm")
-(eigl-vlm:build-vlm "build/")      ; returns the pathname of the kernel
+(eigl-vlm:build-vlm "build/")          ; a kernel that runs a program from standard input
+(eigl-vlm:build-seeded-vlm "build/")   ; a kernel with the seed built in
 (asdf:test-system "eigl-vlm")
 ```
 
