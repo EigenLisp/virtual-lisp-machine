@@ -279,7 +279,9 @@ output and exit status."
   (check "an interpreted function called with too many arguments traps with code 6"
          (= 6 (nth-value 2 (run-seed-file "argument-counts.lisp"))))
   (check "%READ-OCTET reads the input after a form, and %UNREAD-OCTET puts an octet back"
-         (= 65 (nth-value 2 (run-seed-file "read-octets.lisp")))))
+         (= 65 (nth-value 2 (run-seed-file "read-octets.lisp"))))
+  (check "%DISCARD-INPUT drops the buffered input"
+         (= 0 (nth-value 2 (run-seed-file "discard-input.lisp")))))
 (register-test 'test-seed)
 
 (defun test-images ()

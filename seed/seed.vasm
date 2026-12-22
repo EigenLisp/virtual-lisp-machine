@@ -448,6 +448,11 @@
 (primitive "%READ-OCTET" 0 (global-ref read-char) (call 0))
 (primitive "%UNREAD-OCTET" 1 (argument-ref 0) (global-set unread-char) (argument-ref 0))
 (primitive "%SYMBOL-TABLE" 0 (global-ref symbol-table))
+;;; Discards the input buffered and put back, as a program started from an
+;;; image does, whose buffer holds the input of the program that saved it.
+(primitive "%DISCARD-INPUT" 0
+  (global-ref buffer-end) (global-set buffer-position)
+  (push-fixnum -2) (global-set unread-char) (push-nil))
 (primitive "%MAKE-FUNCTION" 1 (argument-ref 0) (make-closure 0))
 (primitive "APPLY" 2 (argument-ref 0) (argument-ref 1) (apply-list))
 (primitive "CONS" 2 (argument-ref 0) (argument-ref 1) (cons))
