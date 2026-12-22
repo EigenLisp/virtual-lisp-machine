@@ -125,6 +125,21 @@
                          (push-fixnum 2) (halt)
                          handler
                          (global-ref 1) (fixnum-add) (halt)))))
+  (check "a cleanup run by a throw may itself exit a cleanup frame normally"
+         (= 47 (status '((push-fixnum 7) (catch-open handler)
+                         (unwind-protect-open cleanup)
+                         (push-fixnum 7) (push-fixnum 42) (throw)
+                         (push-fixnum 1) (halt)
+                         cleanup
+                         (unwind-protect-open inner)
+                         (unwind-protect-close)
+                         inner
+                         (push-fixnum 5) (global-set 1)
+                         (continue-unwind)
+                         (continue-unwind)
+                         (push-fixnum 2) (halt)
+                         handler
+                         (global-ref 1) (fixnum-add) (halt)))))
   (check "a throw without a catch traps"
          (= 70 (status '((push-fixnum 7) (push-fixnum 1) (throw) (push-fixnum 0) (halt))))))
 (register-test 'test-dynamic-environment)

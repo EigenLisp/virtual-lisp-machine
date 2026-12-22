@@ -54,7 +54,6 @@
 (data binding-stack :reserve 1048576)
 (data globals :reserve 32768)
 (data values-area :reserve 520)
-(data pending-area :reserve 544)
 (data nil-object :reserve 48)
 (data t-object :reserve 48)
 (data heap-state :reserve 64)
@@ -65,8 +64,7 @@
 ;;; current space, +24 base of the other space, +32 scan pointer of the
 ;;; collector, +40 binding stack pointer, +48 root of the calling function
 ;;; during collection, +56 offset of the program counter during collection.
-;;; VALUES-AREA: +0 count, then 64 values. PENDING-AREA: +0 whether a throw is
-;;; pending, +8 its tag, +16 its primary value, then a copy of VALUES-AREA.
+;;; VALUES-AREA: +0 count, then 64 values.
 ;;; GLOBALS: 4096 words; global 0 is the trap handler.
 
 ;;; Startup
@@ -92,7 +90,6 @@
            (store w64 pointer (add w64 (address nil-object) (constant w64 9)))
            (set pointer (add w64 pointer (constant w64 8)))))
    (store w64 (address values-area) (constant w64 1))
-   (store w64 (address pending-area) (constant w64 0))
    ;; The object stack, and the initial function made from the program read
    ;; from standard input.
    (set stack (add w64 (address object-stack) (constant w64 268435456)))
@@ -201,7 +198,7 @@
     (return (constant w64 0))))
 
 ;;; Garbage collection: a copying collector (Cheney). The roots are the object
-;;; stack, the binding stack, the globals, the values and pending areas, the
+;;; stack, the binding stack, the globals, the values in use, the
 ;;; slots of NIL and T, and the calling function. The program counter is
 ;;; rebased on the code of the function after collection.
 
@@ -224,19 +221,11 @@
     (call forward-range stack (add w64 (address object-stack) (constant w64 268435456)))
     (call forward-range (address binding-stack) (load w64 (add w64 state (constant w64 40))))
     (call forward-range (address globals) (add w64 (address globals) (constant w64 32768)))
-    ;; Only the values in use are roots: the slots past the count, and the
-    ;; pending area when no throw is pending, may hold stale pointers.
+    ;; Only the values in use are roots: the slots past the count may hold
+    ;; stale pointers.
     (call forward-range (add w64 (address values-area) (constant w64 8))
           (add w64 (address values-area)
                (shl w64 (add w64 (load w64 (address values-area)) (constant w64 1)) (constant w64 3))))
-    (if (ne w64 (load w64 (address pending-area)) (constant w64 0))
-        (seq (call forward-range (add w64 (address pending-area) (constant w64 8))
-                   (add w64 (address pending-area) (constant w64 24)))
-             (call forward-range (add w64 (address pending-area) (constant w64 32))
-                   (add w64 (address pending-area)
-                        (shl w64 (add w64 (load w64 (add w64 (address pending-area) (constant w64 24)))
-                                      (constant w64 4))
-                             (constant w64 3))))))
     (call forward-range (add w64 (address nil-object) (constant w64 8))
           (add w64 (address nil-object) (constant w64 48)))
     (call forward-range (add w64 (address t-object) (constant w64 8))
@@ -406,13 +395,21 @@
                   (set function (load w64 (add w64 base (constant w64 24))))
                   (store w64 (add w64 state (constant w64 40)) base)
                   (if (eq w64 marker (constant w64 75))
-                      ;; A cleanup: run it with the throw pending.
-                      (seq (store w64 (address pending-area) (constant w64 1))
-                           (store w64 (add w64 (address pending-area) (constant w64 8)) tag)
-                           (store w64 (add w64 (address pending-area) (constant w64 16)) value)
-                           (call copy-words (address values-area)
-                                 (add w64 (address pending-area) (constant w64 24))
-                                 (constant w64 65))
+                      ;; A cleanup: run it with a record of the throw on the
+                      ;; stack: the values, their count, the tag, the primary
+                      ;; value, and the fixnum 1. A cleanup run within the
+                      ;; cleanup keeps its own record, so throws do not
+                      ;; interfere.
+                      (seq (let ((count (load w64 (address values-area)))
+                                 (index (constant w64 1)))
+                             (loop (if (lt-u w64 count index) (exit))
+                                   (push stack (load w64 (add w64 (address values-area)
+                                                              (shl w64 index (constant w64 3)))))
+                                   (set index (add w64 index (constant w64 1))))
+                             (push stack (shl w64 count (constant w64 1))))
+                           (push stack tag)
+                           (push stack value)
+                           (push stack (constant w64 2))
                            (set pc (add w64 (call code-bytes function)
                                         (sar w64 (load w64 (add w64 base (constant w64 32)))
                                              (constant w64 1))))
@@ -425,15 +422,6 @@
                            (return (constant w64 0))))
                   (set pointer base)))))
     (store w64 (add w64 state (constant w64 40)) pointer)
-    (return (constant w64 0))))
-
-(routine copy-words ((source w64) (destination w64) (count w64))
-  :action
-  (let ((index (constant w64 0)))
-    (loop (if (eq w64 index count) (exit))
-          (store w64 (add w64 destination (shl w64 index (constant w64 3)))
-                 (load w64 (add w64 source (shl w64 index (constant w64 3)))))
-          (set index (add w64 index (constant w64 1))))
     (return (constant w64 0))))
 
 ;;; Instructions: constants and the stack
@@ -784,7 +772,9 @@
 
 ;;; Establishes a cleanup frame, whose cleanup code is at OFFSET from the end
 ;;; of this instruction. Normal exit closes the frame with UNWIND-PROTECT-CLOSE
-;;; and falls into the cleanup code, which ends with CONTINUE-UNWIND.
+;;; and falls into the cleanup code, which ends with CONTINUE-UNWIND. Either
+;;; way the cleanup code starts with a record on the stack for CONTINUE-UNWIND:
+;;; 0 after normal exit, or the record of the throw being made.
 (rule unwind-protect-open ((offset offset32))
   :image ((opcode #x37) (offset 32))
   :action (let ((pointer (load w64 (add w64 (address heap-state) (constant w64 40)))))
@@ -802,21 +792,29 @@
 
 (rule unwind-protect-close ()
   :image ((opcode #x38))
-  :action (seq (store w64 (address pending-area) (constant w64 0))
-               (store w64 (add w64 (address heap-state) (constant w64 40))
+  :action (seq (store w64 (add w64 (address heap-state) (constant w64 40))
                       (sub w64 (load w64 (add w64 (address heap-state) (constant w64 40)))
-                           (constant w64 48)))))
+                           (constant w64 48)))
+               ;; No throw is pending: the record is 0.
+               (push stack (constant w64 0))))
 
+;;; Pops the record of UNWIND-PROTECT-CLOSE or of a throw. For a throw, restores
+;;; its values and continues it.
 (rule continue-unwind ()
   :image ((opcode #x39))
-  :action (if (eq w64 (load w64 (address pending-area)) (constant w64 0))
+  :action (if (eq w64 (pop stack) (constant w64 0))
               (next)
-              (seq (store w64 (address pending-area) (constant w64 0))
-                   (call copy-words (add w64 (address pending-area) (constant w64 24))
-                         (address values-area) (constant w64 65))
-                   (call throw-to (load w64 (add w64 (address pending-area) (constant w64 8)))
-                         (load w64 (add w64 (address pending-area) (constant w64 16))))
-                   (dispatch))))
+              (let ((value (pop stack))
+                    (tag (pop stack))
+                    (count (sar w64 (pop stack) (constant w64 1))))
+                (store w64 (address values-area) count)
+                (let ((index count))
+                  (loop (if (eq w64 index (constant w64 0)) (exit))
+                        (store w64 (add w64 (address values-area) (shl w64 index (constant w64 3)))
+                               (pop stack))
+                        (set index (sub w64 index (constant w64 1)))))
+                (call throw-to tag value)
+                (dispatch))))
 
 ;;; Conses
 
