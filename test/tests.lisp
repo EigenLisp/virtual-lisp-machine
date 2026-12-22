@@ -184,3 +184,37 @@ the result of the instruction."
   (check "an operand that is not a double float traps"
          (= 70 (status '((push-fixnum 1) (push-fixnum 2) (double-fadd) (halt))))))
 (register-test 'test-doubles)
+
+(defun test-literals-and-dynamic-calls ()
+  "Literal octets and strings, calls with a computed count, and APPLY-LIST."
+  (check "a literal octet vector is written out"
+         (string= (format nil "seed~%")
+                  (run '((push-fixnum 1) (literal-octets text 5) (push-fixnum 0) (push-fixnum 5)
+                         (write-octets) (drop) (push-fixnum 0) (halt)
+                         text (:octets "seed" 10)))))
+  (check "a literal string holds its characters"
+         (= 101 (status '((literal-string text 4) (push-fixnum 1) (raw-ref32) (halt)
+                          text (:octets "seed")))))
+  (check "a call with a computed count passes its arguments"
+         (= 9 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil callee)
+                        (push-function) (push-fixnum 4) (push-fixnum 5) (push-fixnum 2)
+                        (call-dynamic) (halt)
+                        callee
+                        (argument-ref 0) (argument-ref 1) (fixnum-add) (return-single)))))
+  (check "APPLY-LIST spreads a list of arguments"
+         (= 9 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil callee)
+                        (push-function)
+                        (push-fixnum 4) (push-fixnum 5) (push-nil) (cons) (cons)
+                        (apply-list) (halt)
+                        callee
+                        (argument-ref 0) (argument-ref 1) (fixnum-add) (return-single))))))
+(register-test 'test-literals-and-dynamic-calls)
+
+(defun test-built-in-seed ()
+  "A kernel built with a seed runs it without reading standard input."
+  (let* ((seed (assemble-program '((push-fixnum 33) (halt))))
+         (kernel (build-vlm (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory))
+                            :name "seeded" :seed seed)))
+    (check "the built-in seed runs"
+           (= 33 (nth-value 2 (run-program kernel #()))))))
+(register-test 'test-built-in-seed)
