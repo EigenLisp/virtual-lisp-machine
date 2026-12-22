@@ -61,6 +61,8 @@
 (data trap-message :bytes "EigenLisp VLM: unhandled trap ")
 (data digits :reserve 32)
 (data image-header :reserve 64)
+(data system-call-arguments :reserve 48)
+(data pointer-arrays :reserve 49152)
 
 ;;; HEAP-STATE: +0 allocation pointer, +8 allocation limit, +16 base of the
 ;;; current space, +24 base of the other space, +32 scan pointer of the
@@ -1546,3 +1548,55 @@
                          (set scan (add w64 scan (constant w64 16))))))))
       (push stack (call relocate (load w64 (add w64 header (constant w64 56)))))
       (return (constant w64 0)))))
+
+;;; System calls
+
+;;; Returns the word passed to the host for the argument VALUE of a system
+;;; call: a fixnum as its value, NIL as 0, a vector of octets as the address of
+;;; its octets, and a simple vector of vectors of octets as the address of a
+;;; null-terminated array of the addresses of their octets, built at AREA.
+;;; Nothing is allocated, so the addresses stay valid during the call.
+(routine marshal ((value w64) (area w64))
+  :action
+  (seq (if (eq w64 (and w64 value (constant w64 1)) (constant w64 0))
+           (return (sar w64 value (constant w64 1))))
+       (if (eq w64 value (add w64 (address nil-object) (constant w64 9)))
+           (return (constant w64 0)))
+       (if (ne w64 (and w64 value (constant w64 15)) (constant w64 9))
+           (return value))
+       (let ((widetag (and w64 (load w64 (sub w64 value (constant w64 9))) (constant w64 255))))
+         (if (eq w64 widetag (constant w64 63))
+             (return (add w64 value (constant w64 7))))
+         (if (eq w64 widetag (constant w64 31))
+             (let ((count (sar w64 (load w64 (sub w64 value (constant w64 1))) (constant w64 1)))
+                   (index (constant w64 0)))
+               (loop (if (eq w64 index count) (exit))
+                     (store w64 (add w64 area (shl w64 index (constant w64 3)))
+                            (add w64 (load w64 (add w64 (add w64 value (constant w64 7))
+                                                    (shl w64 index (constant w64 3))))
+                                 (constant w64 7)))
+                     (set index (add w64 index (constant w64 1))))
+               (store w64 (add w64 area (shl w64 count (constant w64 3))) (constant w64 0))
+               (return area)))
+         (return value))))
+
+;;; Pops COUNT arguments, at most six, and the number of a system call of the
+;;; host; makes the call and pushes its result as a fixnum: a negated error
+;;; number on failure. An argument that is a simple vector holds at most 1023
+;;; vectors of octets.
+(rule system-call ((count index8))
+  :image ((opcode #x96) (count 8))
+  :action
+  (let ((arguments (address system-call-arguments))
+        (index (constant w64 0)))
+    (loop (if (eq w64 index (constant w64 6)) (exit))
+          (store w64 (add w64 arguments (shl w64 index (constant w64 3))) (constant w64 0))
+          (set index (add w64 index (constant w64 1))))
+    (set index count)
+    (loop (if (eq w64 index (constant w64 0)) (exit))
+          (set index (sub w64 index (constant w64 1)))
+          (store w64 (add w64 arguments (shl w64 index (constant w64 3)))
+                 (call marshal (pop stack)
+                       (add w64 (address pointer-arrays) (shl w64 index (constant w64 13))))))
+    (let ((number (sar w64 (pop stack) (constant w64 1))))
+      (push stack (shl w64 (system-call-block number arguments) (constant w64 1))))))

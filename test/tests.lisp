@@ -314,3 +314,24 @@ output and exit status."
                    (nth-value 1 (uiop:run-program (list (namestring (kernel)) "/nonexistent.image")
                                                   :error-output :string :ignore-error-status t))))))
 (register-test 'test-images)
+
+(defun test-system-calls ()
+  "System calls with computed numbers and marshalled arguments."
+  (check "write(2) through SYSTEM-CALL writes a literal vector of octets"
+         (string= (format nil "hi~%")
+                  (run '((push-fixnum 1) (push-fixnum 1) (literal-octets text 3) (push-fixnum 3)
+                         (system-call 3) (drop) (push-fixnum 0) (halt)
+                         text (:octets "hi" 10)))))
+  (check "fork(2) and wait4(2): the parent reads the exit status of the child"
+         (= 3 (status '((push-fixnum 57) (system-call 0)
+                        (dup) (push-fixnum 0) (fixnum-eq) (jump-if-not-nil child)
+                        (global-set 1) (literal-octets buffer 4) (global-set 2)
+                        (push-fixnum 61) (global-ref 1) (global-ref 2) (push-fixnum 0) (push-fixnum 0)
+                        (system-call 4) (drop)
+                        (global-ref 2) (push-fixnum 1) (raw-ref8) (halt)
+                        child (drop) (push-fixnum 3) (halt)
+                        buffer (:octets "xxxx")))))
+  (check "a failed system call returns a negated error number"
+         (= 9 (status '((push-fixnum 3) (push-fixnum 999) (system-call 1)
+                        (push-fixnum 0) (swap) (fixnum-sub) (halt))))))
+(register-test 'test-system-calls)
