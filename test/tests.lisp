@@ -156,3 +156,31 @@ the result of the instruction."
                          (write-octets) (drop)
                          (push-fixnum 0) (halt))))))
 (register-test 'test-output)
+
+(defun test-doubles ()
+  "Double-float arithmetic, conversion and comparison."
+  (check "1.5 plus 2.25 times 4 truncates to 15"
+         ;; (1.5 + 2.25) * 4 = 15.0
+         (= 15 (status '((push-fixnum 3) (double-from-fixnum) (push-fixnum 2) (double-from-fixnum)
+                         (double-fdiv)
+                         (push-fixnum 9) (double-from-fixnum) (push-fixnum 4) (double-from-fixnum)
+                         (double-fdiv)
+                         (double-fadd)
+                         (push-fixnum 4) (double-from-fixnum) (double-fmul)
+                         (double-truncate) (halt)))))
+  (check "the square root of 1764 is 42"
+         (= 42 (status '((push-fixnum 1764) (double-from-fixnum) (double-sqrt)
+                         (double-truncate) (halt)))))
+  (check "1.0 is less than 2.0"
+         (= 1 (status '((push-fixnum 1) (double-from-fixnum) (push-fixnum 2) (double-from-fixnum)
+                        (double-flt) (jump-if-nil wrong) (push-fixnum 1) (halt)
+                        wrong (push-fixnum 0) (halt)))))
+  (check "the high bits of 1.0 begin with #x3F"
+         (= #x3F (status (quote ((push-fixnum 1) (double-from-fixnum) (double-bits)
+                                 (drop) (push-fixnum -24) (fixnum-shift) (halt))))))
+  (check "bits round-trip through a double float"
+         (= #x3F (status '((push-fixnum #x3FF00000) (push-fixnum 0) (double-from-bits)
+                           (double-bits) (drop) (push-fixnum -24) (fixnum-shift) (halt)))))
+  (check "an operand that is not a double float traps"
+         (= 70 (status '((push-fixnum 1) (push-fixnum 2) (double-fadd) (halt))))))
+(register-test 'test-doubles)
