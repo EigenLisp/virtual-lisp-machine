@@ -443,6 +443,11 @@
   (global-set macro-table) (argument-ref 0))
 (primitive "%SET-TRAP-HANDLER" 1 (argument-ref 0) (global-set 0) (argument-ref 0))
 (primitive "%END-OF-INPUT-P" 1 (argument-ref 0) (push-unbound) (eq))
+;;; The reader of Core reads through the buffer of the seed, and replaces the
+;;; symbol table of the seed with packages.
+(primitive "%READ-OCTET" 0 (global-ref read-char) (call 0))
+(primitive "%UNREAD-OCTET" 1 (argument-ref 0) (global-set unread-char) (argument-ref 0))
+(primitive "%SYMBOL-TABLE" 0 (global-ref symbol-table))
 (primitive "%MAKE-FUNCTION" 1 (argument-ref 0) (make-closure 0))
 (primitive "APPLY" 2 (argument-ref 0) (argument-ref 1) (apply-list))
 (primitive "CONS" 2 (argument-ref 0) (argument-ref 1) (cons))

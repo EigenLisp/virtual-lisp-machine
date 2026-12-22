@@ -277,7 +277,9 @@ output and exit status."
   (check "recursion 200000 deep, and a collection"
          (= 2 (nth-value 2 (run-seed-file "deep-recursion.lisp"))))
   (check "an interpreted function called with too many arguments traps with code 6"
-         (= 6 (nth-value 2 (run-seed-file "argument-counts.lisp")))))
+         (= 6 (nth-value 2 (run-seed-file "argument-counts.lisp"))))
+  (check "%READ-OCTET reads the input after a form, and %UNREAD-OCTET puts an octet back"
+         (= 65 (nth-value 2 (run-seed-file "read-octets.lisp")))))
 (register-test 'test-seed)
 
 (defun test-images ()
