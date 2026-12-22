@@ -1,0 +1,1153 @@
+;;;; vlm.description
+;;;; The description of the EigenLisp Virtual Lisp Machine, proof of concept.
+;;;;
+;;;; Copyright (c) 2026 The EigenLisp Contributors. MIT License.
+;;;;
+;;;; Object representation (see design-specification, specification/
+;;;; vlm-primitives-v0.md, section 3). A Lisp object is a tagged 64-bit word.
+;;;; Low tags: fixnum xxx0 (value shifted left by one); cons 0011; function
+;;;; 0101; instance 0111; other 1001; immediate 1011. Immediates: a character
+;;;; has the low octet #x0B and its code above; the unbound marker is #x1B;
+;;;; #x2B marks a forwarded cons; #x3B, #x4B and #x5B mark the frames of the
+;;;; binding stack.
+;;;;
+;;;; Heap objects are aligned to 16 octets. An object other than a cons begins
+;;;; with a header: the widetag in bits 0 to 7 (low nibble #xF), the number of
+;;;; boxed slots after the header in bits 8 to 31, and the number of words after
+;;;; the header in bits 32 to 63. Boxed slots precede raw data. Widetags: symbol
+;;;; #x0F, simple-vector #x1F, string #x2F (UTF-32), octet-vector #x3F, code
+;;;; #x4F, function #x5F, double-float #x6F, instance #x7F.
+;;;;
+;;;; Frames on the object stack (it grows toward lower addresses). After a
+;;;; call of N arguments, FRAME points at: +0 the argument count, +8 the return
+;;;; offset (both as fixnums), +16 the calling function, +24 the calling frame;
+;;;; argument I is at +32+8(N-1-I), and the function called at +32+8N. Local J
+;;;; is at -8(J+1). Raw addresses of the stack are aligned to eight octets, so
+;;;; they read as fixnums and the collector leaves them alone.
+
+(description vlm
+  :kind :machine
+  :word-size 64
+  :byte-order :little)
+
+;;; Operand types
+
+(type index8 (card 8))
+(type index16 (card 16))
+(type signed32 (int 32))
+(type offset32 (int 32))
+
+;;; Storage
+
+(storage pc :kind :program-counter :mode w64)
+(storage stack :kind :stack :mode w64)
+(storage frame :kind :register :mode w64)
+(storage function :kind :register :mode w64)
+
+(field opcode 8)
+
+;;; Static data and areas
+
+(data from-space :reserve 67108864)
+(data to-space :reserve 67108864)
+(data object-stack :reserve 8388608)
+(data binding-stack :reserve 1048576)
+(data globals :reserve 32768)
+(data values-area :reserve 520)
+(data pending-area :reserve 528)
+(data nil-object :reserve 48)
+(data t-object :reserve 48)
+(data heap-state :reserve 64)
+(data trap-message :bytes "EigenLisp VLM: unhandled trap ")
+(data digits :reserve 32)
+
+;;; HEAP-STATE: +0 allocation pointer, +8 allocation limit, +16 base of the
+;;; current space, +24 base of the other space, +32 scan pointer of the
+;;; collector, +40 binding stack pointer, +48 root of the calling function
+;;; during collection, +56 offset of the program counter during collection.
+;;; VALUES-AREA: +0 count, then 64 values. PENDING-AREA: +0 whether a throw is
+;;; pending, +8 its tag, +16 its primary value, then a copy of VALUES-AREA.
+;;; GLOBALS: 4096 words; global 0 is the trap handler.
+
+;;; Startup
+
+(routine start ()
+  :action
+  (seq
+   ;; Heap: the current space is FROM-SPACE.
+   (store w64 (address heap-state) (address from-space))
+   (store w64 (add w64 (address heap-state) (constant w64 8))
+          (add w64 (address from-space) (constant w64 67108864)))
+   (store w64 (add w64 (address heap-state) (constant w64 16)) (address from-space))
+   (store w64 (add w64 (address heap-state) (constant w64 24)) (address to-space))
+   (store w64 (add w64 (address heap-state) (constant w64 40)) (address binding-stack))
+   ;; NIL and T: symbols whose slots are NIL, except the value of T.
+   (call initialize-symbol (address nil-object))
+   (call initialize-symbol (address t-object))
+   (store w64 (add w64 (address t-object) (constant w64 16))
+          (add w64 (address t-object) (constant w64 9)))
+   ;; Globals: every global is NIL.
+   (let ((pointer (address globals)))
+     (loop (if (eq w64 pointer (add w64 (address globals) (constant w64 32768))) (exit))
+           (store w64 pointer (add w64 (address nil-object) (constant w64 9)))
+           (set pointer (add w64 pointer (constant w64 8)))))
+   (store w64 (address values-area) (constant w64 1))
+   (store w64 (address pending-area) (constant w64 0))
+   ;; The object stack, and the initial function made from the program read
+   ;; from standard input.
+   (set stack (add w64 (address object-stack) (constant w64 8388608)))
+   (set frame stack)
+   (set function (constant w64 0))
+   (call load-program)
+   (call enter-function (constant w64 0) (constant w64 0))
+   (dispatch)))
+
+(routine initialize-symbol ((base w64))
+  :action
+  (let ((nil-value (add w64 (address nil-object) (constant w64 9))))
+    ;; Widetag #x0F, five boxed slots, five words.
+    (store w64 base (or w64 (shl w64 (constant w64 5) (constant w64 32))
+                         (constant w64 1295)))
+    (store w64 (add w64 base (constant w64 8)) nil-value)
+    (store w64 (add w64 base (constant w64 16)) nil-value)
+    (store w64 (add w64 base (constant w64 24)) nil-value)
+    (store w64 (add w64 base (constant w64 32)) nil-value)
+    (store w64 (add w64 base (constant w64 40)) nil-value)
+    (return (constant w64 0))))
+
+;;; Reads the program from standard input into a new code object, and pushes a
+;;; function of that code with no environment.
+(routine load-program ()
+  :action
+  (let ((buffer (address to-space))
+        (length (constant w64 0)))
+    (loop (let ((count (system-call 0 (constant w64 0) (add w64 buffer length)
+                                    (constant w64 65536))))
+            (if (le-s w64 count (constant w64 0)) (exit))
+            (set length (add w64 length count))))
+    ;; The code object is kept on the stack while the function is allocated.
+    (push stack (call make-code-from length buffer))
+    (let ((closure (call allocate (constant w64 24))))
+        (store w64 closure (constant w64 8589935199))
+        (store w64 (add w64 closure (constant w64 8)) (pop stack))
+        (store w64 (add w64 closure (constant w64 16))
+               (add w64 (address nil-object) (constant w64 9)))
+        (push stack (add w64 closure (constant w64 5)))
+        (return (constant w64 0)))))
+
+;;; Returns a tagged code object holding LENGTH octets copied from SOURCE, with
+;;; no constants. SOURCE must not be in the heap.
+(routine make-code-from ((length w64) (source w64))
+  :action
+  (let ((words (shr w64 (add w64 length (constant w64 7)) (constant w64 3))))
+    (let ((base (call allocate (shl w64 (add w64 words (constant w64 3)) (constant w64 3)))))
+      (store w64 base (or w64 (shl w64 (add w64 words (constant w64 2)) (constant w64 32))
+                           (constant w64 591)))
+      (store w64 (add w64 base (constant w64 8))
+             (add w64 (address nil-object) (constant w64 9)))
+      (store w64 (add w64 base (constant w64 16)) (shl w64 length (constant w64 1)))
+      (let ((index (constant w64 0)))
+        (loop (if (eq w64 index length) (exit))
+              (store w8 (add w64 (add w64 base (constant w64 24)) index)
+                     (load w8 (add w64 source index)))
+              (set index (add w64 index (constant w64 1)))))
+      (return (add w64 base (constant w64 9))))))
+
+;;; Allocation
+
+;;; Returns the base address of SIZE octets of new memory, rounded up to 16 and
+;;; filled with zeros, collecting garbage when the current space is full.
+(routine allocate ((size w64))
+  :action
+  (let ((rounded (and w64 (add w64 size (constant w64 15)) (not w64 (constant w64 15))))
+        (state (address heap-state)))
+    (if (lt-u w64 (load w64 (add w64 state (constant w64 8)))
+              (add w64 (load w64 state) rounded))
+        (seq (call collect-garbage)
+             (if (lt-u w64 (load w64 (add w64 state (constant w64 8)))
+                       (add w64 (load w64 state) rounded))
+                 (call fatal (constant w64 9)))))
+    (let ((base (load w64 state))
+          (pointer (load w64 state)))
+      (store w64 state (add w64 base rounded))
+      (loop (if (eq w64 pointer (add w64 base rounded)) (exit))
+            (store w64 pointer (constant w64 0))
+            (set pointer (add w64 pointer (constant w64 8))))
+      (return base))))
+
+;;; Prints the trap CODE on standard error and exits with status 70.
+(routine fatal ((code w64))
+  :action
+  (seq (system-call 1 (constant w64 2) (address trap-message) (constant w64 30))
+       (call print-number code)
+       (system-call 60 (constant w64 70))
+       (return (constant w64 0))))
+
+(routine print-number ((value w64))
+  :action
+  (let ((end (add w64 (address digits) (constant w64 32)))
+        (pointer (add w64 (address digits) (constant w64 31)))
+        (n value))
+    (store w8 pointer (constant w64 10))
+    (loop (set pointer (sub w64 pointer (constant w64 1)))
+          (store w8 pointer (add w64 (rem-u w64 n (constant w64 10)) (constant w64 48)))
+          (set n (div-u w64 n (constant w64 10)))
+          (if (eq w64 n (constant w64 0)) (exit)))
+    (system-call 1 (constant w64 2) pointer (sub w64 end pointer))
+    (return (constant w64 0))))
+
+;;; Garbage collection: a copying collector (Cheney). The roots are the object
+;;; stack, the binding stack, the globals, the values and pending areas, the
+;;; slots of NIL and T, and the calling function. The program counter is
+;;; rebased on the code of the function after collection.
+
+(routine collect-garbage ()
+  :action
+  (let ((state (address heap-state)))
+    ;; Save the offset of the program counter and the function as a root.
+    (store w64 (add w64 state (constant w64 48)) function)
+    (if (ne w64 function (constant w64 0))
+        (store w64 (add w64 state (constant w64 56))
+               (sub w64 pc (call code-bytes function))))
+    ;; The other space becomes the space allocated into.
+    (let ((new (load w64 (add w64 state (constant w64 24)))))
+      (store w64 (add w64 state (constant w64 24)) (load w64 (add w64 state (constant w64 16))))
+      (store w64 (add w64 state (constant w64 16)) new)
+      (store w64 state new)
+      (store w64 (add w64 state (constant w64 32)) new)
+      (store w64 (add w64 state (constant w64 8)) (add w64 new (constant w64 67108864))))
+    ;; Roots.
+    (call forward-range stack (add w64 (address object-stack) (constant w64 8388608)))
+    (call forward-range (address binding-stack) (load w64 (add w64 state (constant w64 40))))
+    (call forward-range (address globals) (add w64 (address globals) (constant w64 32768)))
+    (call forward-range (add w64 (address values-area) (constant w64 8))
+          (add w64 (address values-area) (constant w64 520)))
+    (call forward-range (add w64 (address pending-area) (constant w64 8))
+          (add w64 (address pending-area) (constant w64 528)))
+    (call forward-range (add w64 (address nil-object) (constant w64 8))
+          (add w64 (address nil-object) (constant w64 48)))
+    (call forward-range (add w64 (address t-object) (constant w64 8))
+          (add w64 (address t-object) (constant w64 48)))
+    (call forward-range (add w64 state (constant w64 48)) (add w64 state (constant w64 56)))
+    ;; Scan the copied objects.
+    (loop (let ((scan (load w64 (add w64 state (constant w64 32)))))
+            (if (eq w64 scan (load w64 state)) (exit))
+            (let ((first (load w64 scan)))
+              (if (eq w64 (and w64 first (constant w64 15)) (constant w64 15))
+                  (seq (call forward-range (add w64 scan (constant w64 8))
+                             (add w64 (add w64 scan (constant w64 8))
+                                  (shl w64 (and w64 (shr w64 first (constant w64 8))
+                                                (constant w64 16777215))
+                                       (constant w64 3))))
+                       (store w64 (add w64 state (constant w64 32))
+                              (add w64 scan (call object-size first))))
+                  (seq (call forward-range scan (add w64 scan (constant w64 16)))
+                       (store w64 (add w64 state (constant w64 32))
+                              (add w64 scan (constant w64 16))))))))
+    (set function (load w64 (add w64 state (constant w64 48))))
+    (if (ne w64 function (constant w64 0))
+        (set pc (add w64 (call code-bytes function)
+                     (load w64 (add w64 state (constant w64 56))))))
+    (return (constant w64 0))))
+
+;;; The size in octets of an object with header HEADER, rounded up to 16.
+(routine object-size ((header w64))
+  :action
+  (return (and w64 (add w64 (shl w64 (add w64 (shr w64 header (constant w64 32))
+                                           (constant w64 1))
+                                      (constant w64 3))
+                         (constant w64 15))
+               (not w64 (constant w64 15)))))
+
+;;; The address of the first octet of the code of the tagged function FN.
+(routine code-bytes ((fn w64))
+  :action
+  (return (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 15))))
+
+;;; Forwards every word in the range [START, END).
+(routine forward-range ((start w64) (end w64))
+  :action
+  (let ((address start))
+    (loop (if (eq w64 address end) (exit))
+          (store w64 address (call forward (load w64 address)))
+          (set address (add w64 address (constant w64 8))))
+    (return (constant w64 0))))
+
+;;; Returns the new location of the tagged VALUE, copying its object into the
+;;; current space if it has not been copied yet. Values that are not pointers
+;;; into the other space are returned unchanged.
+(routine forward ((value w64))
+  :action
+  (let ((tag (and w64 value (constant w64 15)))
+        (state (address heap-state)))
+    (if (or w64 (eq w64 (and w64 tag (constant w64 1)) (constant w64 0))
+            (eq w64 tag (constant w64 11)))
+        (return value))
+    (let ((base (and w64 value (not w64 (constant w64 15))))
+          (other (load w64 (add w64 state (constant w64 24)))))
+      (if (or w64 (lt-u w64 base other)
+              (le-u w64 (add w64 other (constant w64 67108864)) base))
+          (return value))
+      (let ((first (load w64 base)))
+        (if (eq w64 tag (constant w64 3))
+            (seq (if (eq w64 first (constant w64 43))
+                     (return (load w64 (add w64 base (constant w64 8)))))
+                 (let ((new (load w64 state)))
+                   (store w64 new first)
+                   (store w64 (add w64 new (constant w64 8)) (load w64 (add w64 base (constant w64 8))))
+                   (store w64 state (add w64 new (constant w64 16)))
+                   (store w64 base (constant w64 43))
+                   (store w64 (add w64 base (constant w64 8)) (add w64 new (constant w64 3)))
+                   (return (add w64 new (constant w64 3))))))
+        (if (ne w64 (and w64 first (constant w64 15)) (constant w64 15))
+            (return first))
+        (let ((new (load w64 state))
+              (size (call object-size first))
+              (index (constant w64 0)))
+          (loop (if (eq w64 index size) (exit))
+                (store w64 (add w64 new index) (load w64 (add w64 base index)))
+                (set index (add w64 index (constant w64 8))))
+          (store w64 state (add w64 new size))
+          (store w64 base (add w64 new tag))
+          (return (add w64 new tag)))))))
+
+;;; Calls
+
+;;; Enters the function below COUNT arguments on the stack, returning to
+;;; RETURN-OFFSET in the code of the current function.
+(routine enter-function ((count w64) (return-offset w64))
+  :action
+  (seq (push stack frame)
+       (push stack function)
+       (push stack (shl w64 return-offset (constant w64 1)))
+       (push stack (shl w64 count (constant w64 1)))
+       (set frame stack)
+       (set function (load w64 (add w64 stack (shl w64 (add w64 count (constant w64 4))
+                                                    (constant w64 3)))))
+       (set pc (call code-bytes function))
+       (return (constant w64 0))))
+
+;;; Calls the trap handler, global 0, with the trap CODE and OBJECT, returning
+;;; to the instruction after the trapping instruction, which is LENGTH octets
+;;; long. Without a handler, the trap is fatal.
+(routine trap ((code w64) (object w64) (length w64))
+  :action
+  (let ((handler (load w64 (address globals))))
+    (if (ne w64 (and w64 handler (constant w64 15)) (constant w64 5))
+        (call fatal code))
+    (push stack handler)
+    (push stack (shl w64 code (constant w64 1)))
+    (push stack object)
+    (call enter-function (constant w64 2)
+          (sub w64 (add w64 pc length) (call code-bytes function)))
+    (return (constant w64 0))))
+
+;;; Returns from the current function with the value on the top of the stack.
+(routine return-from-function ()
+  :action
+  (let ((value (pop stack))
+        (count (sar w64 (load w64 frame) (constant w64 1)))
+        (offset (sar w64 (load w64 (add w64 frame (constant w64 8))) (constant w64 1)))
+        (caller (load w64 (add w64 frame (constant w64 16)))))
+    (if (eq w64 caller (constant w64 0))
+        (system-call 60 (sar w64 value (constant w64 1))))
+    (set stack (add w64 frame (shl w64 (add w64 count (constant w64 5)) (constant w64 3))))
+    (set frame (load w64 (add w64 frame (constant w64 24))))
+    (set function caller)
+    (push stack value)
+    (set pc (add w64 (call code-bytes function) offset))
+    (return (constant w64 0))))
+
+;;; Unwinding: transfers control to the catch frame whose tag is TAG, with the
+;;; primary VALUE, restoring special bindings and running cleanups on the way.
+;;; Returns 0 when it has set the program counter, 1 when no frame has TAG.
+(routine throw-to ((tag w64) (value w64))
+  :action
+  (let ((state (address heap-state))
+        (pointer (load w64 (add w64 (address heap-state) (constant w64 40)))))
+    ;; Find the frame first, so that a missing tag unwinds nothing.
+    (let ((found (constant w64 0))
+          (probe pointer))
+      (loop (if (eq w64 probe (address binding-stack)) (exit))
+            (let ((marker (load w64 (sub w64 probe (constant w64 8)))))
+              (if (eq w64 marker (constant w64 91))
+                  (set probe (sub w64 probe (constant w64 24)))
+                  (seq (if (and w64 (eq w64 marker (constant w64 59))
+                                (eq w64 (load w64 (sub w64 probe (constant w64 48))) tag))
+                           (seq (set found (constant w64 1)) (exit)))
+                       (set probe (sub w64 probe (constant w64 48)))))))
+      (if (eq w64 found (constant w64 0)) (return (constant w64 1))))
+    (loop (let ((marker (load w64 (sub w64 pointer (constant w64 8)))))
+            (if (eq w64 marker (constant w64 91))
+                (seq (store w64 (add w64 (load w64 (sub w64 pointer (constant w64 24)))
+                                     (constant w64 7))
+                            (load w64 (sub w64 pointer (constant w64 16))))
+                     (set pointer (sub w64 pointer (constant w64 24))))
+                (let ((base (sub w64 pointer (constant w64 48))))
+                  (set stack (load w64 (add w64 base (constant w64 8))))
+                  (set frame (load w64 (add w64 base (constant w64 16))))
+                  (set function (load w64 (add w64 base (constant w64 24))))
+                  (store w64 (add w64 state (constant w64 40)) base)
+                  (if (eq w64 marker (constant w64 75))
+                      ;; A cleanup: run it with the throw pending.
+                      (seq (store w64 (address pending-area) (constant w64 1))
+                           (store w64 (add w64 (address pending-area) (constant w64 8)) tag)
+                           (store w64 (add w64 (address pending-area) (constant w64 16)) value)
+                           (call copy-words (address values-area)
+                                 (add w64 (address pending-area) (constant w64 24))
+                                 (constant w64 65))
+                           (set pc (add w64 (call code-bytes function)
+                                        (sar w64 (load w64 (add w64 base (constant w64 32)))
+                                             (constant w64 1))))
+                           (return (constant w64 0))))
+                  (if (eq w64 (load w64 base) tag)
+                      (seq (push stack value)
+                           (set pc (add w64 (call code-bytes function)
+                                        (sar w64 (load w64 (add w64 base (constant w64 32)))
+                                             (constant w64 1))))
+                           (return (constant w64 0))))
+                  (set pointer base)))))
+    (store w64 (add w64 state (constant w64 40)) pointer)
+    (return (constant w64 0))))
+
+(routine copy-words ((source w64) (destination w64) (count w64))
+  :action
+  (let ((index (constant w64 0)))
+    (loop (if (eq w64 index count) (exit))
+          (store w64 (add w64 destination (shl w64 index (constant w64 3)))
+                 (load w64 (add w64 source (shl w64 index (constant w64 3)))))
+          (set index (add w64 index (constant w64 1))))
+    (return (constant w64 0))))
+
+;;; Instructions: constants and the stack
+
+(rule halt ()
+  :image ((opcode #x00))
+  :action (system-call 60 (sar w64 (pop stack) (constant w64 1))))
+
+(rule drop ()
+  :image ((opcode #x01))
+  :action (set stack (add w64 stack (constant w64 8))))
+
+(rule dup ()
+  :image ((opcode #x02))
+  :action (push stack (peek stack 0)))
+
+(rule swap ()
+  :image ((opcode #x03))
+  :action (let ((a (pop stack)) (b (pop stack)))
+            (push stack a)
+            (push stack b)))
+
+(rule push-nil ()
+  :image ((opcode #x04))
+  :action (push stack (add w64 (address nil-object) (constant w64 9))))
+
+(rule push-t ()
+  :image ((opcode #x05))
+  :action (push stack (add w64 (address t-object) (constant w64 9))))
+
+(rule push-fixnum ((value signed32))
+  :image ((opcode #x06) (value 32))
+  :action (push stack (shl w64 value (constant w64 1))))
+
+(rule push-constant ((index index16))
+  :image ((opcode #x07) (index 16))
+  :action (let ((constants (load w64 (add w64 (load w64 (add w64 function (constant w64 3)))
+                                          (constant w64 -1)))))
+            (push stack (load w64 (add w64 constants
+                                       (add w64 (shl w64 index (constant w64 3))
+                                            (constant w64 7)))))))
+
+(rule push-unbound ()
+  :image ((opcode #x08))
+  :action (push stack (constant w64 27)))
+
+(rule drop-under ((count index8))
+  :image ((opcode #x09) (count 8))
+  :action (let ((value (pop stack)))
+            (set stack (add w64 stack (shl w64 count (constant w64 3))))
+            (push stack value)))
+
+;;; Locals, arguments, closures and globals
+
+(rule local-ref ((index index16))
+  :image ((opcode #x10) (index 16))
+  :action (push stack (load w64 (sub w64 frame (shl w64 (add w64 index (constant w64 1))
+                                                        (constant w64 3))))))
+
+(rule local-set ((index index16))
+  :image ((opcode #x11) (index 16))
+  :action (store w64 (sub w64 frame (shl w64 (add w64 index (constant w64 1)) (constant w64 3)))
+                 (pop stack)))
+
+(rule argument-ref ((index index8))
+  :image ((opcode #x12) (index 8))
+  :action (let ((count (sar w64 (load w64 frame) (constant w64 1))))
+            (push stack (load w64 (add w64 frame
+                                       (shl w64 (sub w64 (add w64 count (constant w64 3)) index)
+                                            (constant w64 3)))))))
+
+(rule argument-count ()
+  :image ((opcode #x13))
+  :action (push stack (load w64 frame)))
+
+(rule check-arguments ((minimum index8) (maximum index8))
+  :image ((opcode #x14) (minimum 8) (maximum 8))
+  :action (let ((count (sar w64 (load w64 frame) (constant w64 1))))
+            (if (or w64 (lt-u w64 count minimum)
+                    (and w64 (ne w64 maximum (constant w64 255))
+                         (lt-u w64 maximum count)))
+                (seq (call trap (constant w64 6) (load w64 frame) (constant w64 3))
+                     (dispatch))
+                (next))))
+
+;;; Pushes a list of the arguments from INDEX to the last.
+(rule rest-list ((index index8))
+  :image ((opcode #x15) (index 8))
+  :action (seq (push stack (add w64 (address nil-object) (constant w64 9)))
+               (let ((position (sar w64 (load w64 frame) (constant w64 1))))
+                 (loop (if (le-s w64 position index) (exit))
+                       (set position (sub w64 position (constant w64 1)))
+                       (let ((cell (call allocate (constant w64 16)))
+                             (count (sar w64 (load w64 frame) (constant w64 1))))
+                         (store w64 cell (load w64 (add w64 frame
+                                                         (shl w64 (sub w64 (add w64 count (constant w64 3))
+                                                                       position)
+                                                              (constant w64 3)))))
+                         (store w64 (add w64 cell (constant w64 8)) (pop stack))
+                         (push stack (add w64 cell (constant w64 3))))))))
+
+(rule allocate-locals ((count index16))
+  :image ((opcode #x16) (count 16))
+  :action (let ((index (constant w64 0)))
+            (loop (if (eq w64 index count) (exit))
+                  (push stack (add w64 (address nil-object) (constant w64 9)))
+                  (set index (add w64 index (constant w64 1))))))
+
+(rule closure-ref ((index index16))
+  :image ((opcode #x17) (index 16))
+  :action (push stack (load w64 (add w64 (load w64 (add w64 function (constant w64 11)))
+                                      (add w64 (shl w64 index (constant w64 3))
+                                           (constant w64 7))))))
+
+(rule closure-set ((index index16))
+  :image ((opcode #x18) (index 16))
+  :action (store w64 (add w64 (load w64 (add w64 function (constant w64 11)))
+                          (add w64 (shl w64 index (constant w64 3)) (constant w64 7)))
+                 (pop stack)))
+
+(rule global-ref ((index index16))
+  :image ((opcode #x19) (index 16))
+  :action (push stack (load w64 (add w64 (address globals) (shl w64 index (constant w64 3))))))
+
+(rule global-set ((index index16))
+  :image ((opcode #x1a) (index 16))
+  :action (store w64 (add w64 (address globals) (shl w64 index (constant w64 3))) (pop stack)))
+
+;;; Makes a function of the code object below COUNT values on the stack, with
+;;; an environment holding those values in order.
+(rule make-closure ((count index16))
+  :image ((opcode #x1b) (count 16))
+  :action (let ((environment (call allocate (shl w64 (add w64 count (constant w64 2))
+                                                  (constant w64 3)))))
+            (store w64 environment
+                   (or w64 (shl w64 (add w64 count (constant w64 1)) (constant w64 32))
+                       (or w64 (shl w64 (add w64 count (constant w64 1)) (constant w64 8))
+                           (constant w64 31))))
+            (store w64 (add w64 environment (constant w64 8)) (shl w64 count (constant w64 1)))
+            (let ((index count))
+              (loop (if (eq w64 index (constant w64 0)) (exit))
+                    (store w64 (add w64 environment (shl w64 (add w64 index (constant w64 1))
+                                                             (constant w64 3)))
+                           (pop stack))
+                    (set index (sub w64 index (constant w64 1)))))
+            ;; The environment is reachable only from this local; the code
+            ;; object is on the stack. Allocate the closure, then reload both.
+            (push stack (add w64 environment (constant w64 9)))
+            (let ((closure (call allocate (constant w64 24))))
+              (store w64 closure (constant w64 8589935199))
+              (store w64 (add w64 closure (constant w64 16)) (pop stack))
+              (store w64 (add w64 closure (constant w64 8)) (pop stack))
+              (push stack (add w64 closure (constant w64 5))))))
+
+;;; Control
+
+(rule jump ((offset offset32))
+  :image ((opcode #x20) (offset 32))
+  :action (jump offset))
+
+(rule jump-if-nil ((offset offset32))
+  :image ((opcode #x21) (offset 32))
+  :action (if (eq w64 (pop stack) (add w64 (address nil-object) (constant w64 9)))
+              (jump offset)
+              (next)))
+
+(rule jump-if-not-nil ((offset offset32))
+  :image ((opcode #x22) (offset 32))
+  :action (if (ne w64 (pop stack) (add w64 (address nil-object) (constant w64 9)))
+              (jump offset)
+              (next)))
+
+(rule call ((count index8))
+  :image ((opcode #x23) (count 8))
+  :action (let ((callee (peek stack count)))
+            (if (ne w64 (and w64 callee (constant w64 15)) (constant w64 5))
+                (seq (set stack (add w64 stack (shl w64 (add w64 count (constant w64 1))
+                                                     (constant w64 3))))
+                     (call trap (constant w64 5) callee (constant w64 2))
+                     (dispatch))
+                (seq (call enter-function count
+                           (sub w64 (add w64 pc (constant w64 2)) (call code-bytes function)))
+                     (dispatch)))))
+
+;;; Calls the function below COUNT arguments in place of the current call:
+;;; the arguments and the function replace those of the current frame.
+(rule tail-call ((count index8))
+  :image ((opcode #x24) (count 8))
+  :action (let ((callee (peek stack count)))
+            (if (ne w64 (and w64 callee (constant w64 15)) (constant w64 5))
+                (seq (set stack (add w64 stack (shl w64 (add w64 count (constant w64 1))
+                                                     (constant w64 3))))
+                     (call trap (constant w64 5) callee (constant w64 2))
+                     (dispatch))
+                (let ((old-count (sar w64 (load w64 frame) (constant w64 1)))
+                      (offset (sar w64 (load w64 (add w64 frame (constant w64 8))) (constant w64 1)))
+                      (caller (load w64 (add w64 frame (constant w64 16))))
+                      (caller-frame (load w64 (add w64 frame (constant w64 24))))
+                      (destination (add w64 frame (shl w64 (add w64 old-count (constant w64 5))
+                                                       (constant w64 3))))
+                      (index (add w64 count (constant w64 1))))
+                  ;; Move the callee and its arguments to the top of the
+                  ;; caller's frame, from the deepest word up.
+                  (loop (if (eq w64 index (constant w64 0)) (exit))
+                        (set index (sub w64 index (constant w64 1)))
+                        (set destination (sub w64 destination (constant w64 8)))
+                        (store w64 destination
+                               (load w64 (add w64 stack (shl w64 index (constant w64 3))))))
+                  (set stack destination)
+                  (set frame caller-frame)
+                  (set function caller)
+                  (call enter-function count offset)
+                  (dispatch)))))
+
+(rule return ()
+  :image ((opcode #x25))
+  :action (seq (call return-from-function) (dispatch)))
+
+(rule return-single ()
+  :image ((opcode #x26))
+  :action (seq (store w64 (address values-area) (constant w64 1))
+               (call return-from-function)
+               (dispatch)))
+
+;;; Multiple values
+
+;;; Pops COUNT values into the values area and pushes the first, or NIL.
+(rule values ((count index8))
+  :image ((opcode #x28) (count 8))
+  :action (seq (if (lt-u w64 (constant w64 64) count)
+                   (seq (call trap (constant w64 11) (shl w64 count (constant w64 1))
+                              (constant w64 2))
+                        (dispatch)))
+               (store w64 (address values-area) count)
+               (let ((index count))
+                 (loop (if (eq w64 index (constant w64 0)) (exit))
+                       (store w64 (add w64 (address values-area) (shl w64 index (constant w64 3)))
+                              (pop stack))
+                       (set index (sub w64 index (constant w64 1)))))
+               (if (eq w64 count (constant w64 0))
+                   (push stack (add w64 (address nil-object) (constant w64 9)))
+                   (push stack (load w64 (add w64 (address values-area) (constant w64 8)))))))
+
+(rule single-value ()
+  :image ((opcode #x29))
+  :action (store w64 (address values-area) (constant w64 1)))
+
+;;; Replaces the primary value on the stack by all the values, then their count.
+(rule push-values ()
+  :image ((opcode #x2a))
+  :action (let ((count (load w64 (address values-area)))
+                (index (constant w64 1)))
+            (if (eq w64 count (constant w64 1))
+                (store w64 (add w64 (address values-area) (constant w64 8)) (peek stack 0)))
+            (set stack (add w64 stack (constant w64 8)))
+            (loop (if (lt-u w64 count index) (exit))
+                  (push stack (load w64 (add w64 (address values-area) (shl w64 index (constant w64 3)))))
+                  (set index (add w64 index (constant w64 1))))
+            (push stack (shl w64 count (constant w64 1)))))
+
+;;; Pops a count and that many values, as pushed by PUSH-VALUES, into the
+;;; values area, and pushes the first, or NIL.
+(rule pop-values ()
+  :image ((opcode #x2b))
+  :action (let ((count (sar w64 (pop stack) (constant w64 1))))
+            (store w64 (address values-area) count)
+            (let ((index count))
+              (loop (if (eq w64 index (constant w64 0)) (exit))
+                    (store w64 (add w64 (address values-area) (shl w64 index (constant w64 3)))
+                           (pop stack))
+                    (set index (sub w64 index (constant w64 1)))))
+            (if (eq w64 count (constant w64 0))
+                (push stack (add w64 (address nil-object) (constant w64 9)))
+                (push stack (load w64 (add w64 (address values-area) (constant w64 8)))))))
+
+;;; The dynamic environment
+
+(rule bind ()
+  :image ((opcode #x30))
+  :action (let ((value (pop stack))
+                (symbol (pop stack))
+                (pointer (load w64 (add w64 (address heap-state) (constant w64 40)))))
+            (store w64 pointer symbol)
+            (store w64 (add w64 pointer (constant w64 8)) (load w64 (add w64 symbol (constant w64 7))))
+            (store w64 (add w64 pointer (constant w64 16)) (constant w64 91))
+            (store w64 (add w64 (address heap-state) (constant w64 40))
+                   (add w64 pointer (constant w64 24)))
+            (store w64 (add w64 symbol (constant w64 7)) value)))
+
+(rule unbind ((count index8))
+  :image ((opcode #x31) (count 8))
+  :action (let ((index (constant w64 0))
+                (pointer (load w64 (add w64 (address heap-state) (constant w64 40)))))
+            (loop (if (eq w64 index count) (exit))
+                  (set pointer (sub w64 pointer (constant w64 24)))
+                  (store w64 (add w64 (load w64 pointer) (constant w64 7))
+                         (load w64 (add w64 pointer (constant w64 8))))
+                  (set index (add w64 index (constant w64 1))))
+            (store w64 (add w64 (address heap-state) (constant w64 40)) pointer)))
+
+(rule symbol-value ()
+  :image ((opcode #x32))
+  :action (let ((symbol (pop stack)))
+            (let ((value (load w64 (add w64 symbol (constant w64 7)))))
+              (if (eq w64 value (constant w64 27))
+                  (seq (call trap (constant w64 7) symbol (constant w64 1)) (dispatch))
+                  (seq (push stack value) (next))))))
+
+(rule set-symbol-value ()
+  :image ((opcode #x33))
+  :action (let ((value (pop stack))
+                (symbol (pop stack)))
+            (store w64 (add w64 symbol (constant w64 7)) value)
+            (push stack value)))
+
+;;; Establishes a catch frame for the tag on the stack, whose handler is at
+;;; OFFSET from the end of this instruction.
+(rule catch-open ((offset offset32))
+  :image ((opcode #x34) (offset 32))
+  :action (let ((tag (pop stack))
+                (pointer (load w64 (add w64 (address heap-state) (constant w64 40)))))
+            (store w64 pointer tag)
+            (store w64 (add w64 pointer (constant w64 8)) stack)
+            (store w64 (add w64 pointer (constant w64 16)) frame)
+            (store w64 (add w64 pointer (constant w64 24)) function)
+            (store w64 (add w64 pointer (constant w64 32))
+                   (shl w64 (sub w64 (add w64 (add w64 pc (constant w64 5)) offset)
+                                 (call code-bytes function))
+                        (constant w64 1)))
+            (store w64 (add w64 pointer (constant w64 40)) (constant w64 59))
+            (store w64 (add w64 (address heap-state) (constant w64 40))
+                   (add w64 pointer (constant w64 48)))))
+
+;;; Removes the catch or cleanup frame at the top of the binding stack.
+(rule frame-close ()
+  :image ((opcode #x35))
+  :action (store w64 (add w64 (address heap-state) (constant w64 40))
+                 (sub w64 (load w64 (add w64 (address heap-state) (constant w64 40)))
+                      (constant w64 48))))
+
+(rule throw ()
+  :image ((opcode #x36))
+  :action (let ((value (pop stack))
+                (tag (pop stack)))
+            (if (eq w64 (call throw-to tag value) (constant w64 1))
+                (seq (call trap (constant w64 8) tag (constant w64 1)) (dispatch))
+                (dispatch))))
+
+;;; Establishes a cleanup frame, whose cleanup code is at OFFSET from the end
+;;; of this instruction. Normal exit closes the frame with UNWIND-PROTECT-CLOSE
+;;; and falls into the cleanup code, which ends with CONTINUE-UNWIND.
+(rule unwind-protect-open ((offset offset32))
+  :image ((opcode #x37) (offset 32))
+  :action (let ((pointer (load w64 (add w64 (address heap-state) (constant w64 40)))))
+            (store w64 pointer (constant w64 0))
+            (store w64 (add w64 pointer (constant w64 8)) stack)
+            (store w64 (add w64 pointer (constant w64 16)) frame)
+            (store w64 (add w64 pointer (constant w64 24)) function)
+            (store w64 (add w64 pointer (constant w64 32))
+                   (shl w64 (sub w64 (add w64 (add w64 pc (constant w64 5)) offset)
+                                 (call code-bytes function))
+                        (constant w64 1)))
+            (store w64 (add w64 pointer (constant w64 40)) (constant w64 75))
+            (store w64 (add w64 (address heap-state) (constant w64 40))
+                   (add w64 pointer (constant w64 48)))))
+
+(rule unwind-protect-close ()
+  :image ((opcode #x38))
+  :action (seq (store w64 (address pending-area) (constant w64 0))
+               (store w64 (add w64 (address heap-state) (constant w64 40))
+                      (sub w64 (load w64 (add w64 (address heap-state) (constant w64 40)))
+                           (constant w64 48)))))
+
+(rule continue-unwind ()
+  :image ((opcode #x39))
+  :action (if (eq w64 (load w64 (address pending-area)) (constant w64 0))
+              (next)
+              (seq (store w64 (address pending-area) (constant w64 0))
+                   (call copy-words (add w64 (address pending-area) (constant w64 24))
+                         (address values-area) (constant w64 65))
+                   (call throw-to (load w64 (add w64 (address pending-area) (constant w64 8)))
+                         (load w64 (add w64 (address pending-area) (constant w64 16))))
+                   (dispatch))))
+
+;;; Conses
+
+(rule cons ()
+  :image ((opcode #x40))
+  :action (let ((cell (call allocate (constant w64 16))))
+            (store w64 (add w64 cell (constant w64 8)) (pop stack))
+            (store w64 cell (pop stack))
+            (push stack (add w64 cell (constant w64 3)))))
+
+(rule car ()
+  :image ((opcode #x41))
+  :action (let ((object (pop stack)))
+            (if (eq w64 (and w64 object (constant w64 15)) (constant w64 3))
+                (seq (push stack (load w64 (sub w64 object (constant w64 3)))) (next))
+                (if (eq w64 object (add w64 (address nil-object) (constant w64 9)))
+                    (seq (push stack object) (next))
+                    (seq (call trap (constant w64 2) object (constant w64 1)) (dispatch))))))
+
+(rule cdr ()
+  :image ((opcode #x42))
+  :action (let ((object (pop stack)))
+            (if (eq w64 (and w64 object (constant w64 15)) (constant w64 3))
+                (seq (push stack (load w64 (add w64 object (constant w64 5)))) (next))
+                (if (eq w64 object (add w64 (address nil-object) (constant w64 9)))
+                    (seq (push stack object) (next))
+                    (seq (call trap (constant w64 2) object (constant w64 1)) (dispatch))))))
+
+(rule set-car ()
+  :image ((opcode #x43))
+  :action (let ((value (pop stack)) (object (pop stack)))
+            (if (eq w64 (and w64 object (constant w64 15)) (constant w64 3))
+                (seq (store w64 (sub w64 object (constant w64 3)) value)
+                     (push stack value) (next))
+                (seq (call trap (constant w64 2) object (constant w64 1)) (dispatch)))))
+
+(rule set-cdr ()
+  :image ((opcode #x44))
+  :action (let ((value (pop stack)) (object (pop stack)))
+            (if (eq w64 (and w64 object (constant w64 15)) (constant w64 3))
+                (seq (store w64 (add w64 object (constant w64 5)) value)
+                     (push stack value) (next))
+                (seq (call trap (constant w64 2) object (constant w64 1)) (dispatch)))))
+
+;;; Predicates and objects
+
+(rule eq ()
+  :image ((opcode #x48))
+  :action (if (eq w64 (pop stack) (pop stack))
+              (push stack (add w64 (address t-object) (constant w64 9)))
+              (push stack (add w64 (address nil-object) (constant w64 9)))))
+
+(rule tag-of ()
+  :image ((opcode #x49))
+  :action (push stack (shl w64 (and w64 (pop stack) (constant w64 15)) (constant w64 1))))
+
+;;; Pushes the widetag of an object with a header, or -1 for other objects.
+(rule widetag-of ()
+  :image ((opcode #x4a))
+  :action (let ((object (pop stack)))
+            (if (and w64 (eq w64 (and w64 object (constant w64 1)) (constant w64 1))
+                     (and w64 (ne w64 (and w64 object (constant w64 15)) (constant w64 3))
+                          (ne w64 (and w64 object (constant w64 15)) (constant w64 11))))
+                (push stack (shl w64 (and w64 (load w64 (and w64 object (not w64 (constant w64 15))))
+                                          (constant w64 255))
+                                 (constant w64 1)))
+                (push stack (constant w64 -2)))))
+
+;;; Allocates an object with a header: pops the widetag, the number of boxed
+;;; slots and the total number of words after the header, as fixnums. Boxed
+;;; slots are NIL; raw words are zero.
+(rule allocate-object ()
+  :image ((opcode #x4b))
+  :action (let ((total (sar w64 (peek stack 0) (constant w64 1))))
+            (let ((base (call allocate (shl w64 (add w64 total (constant w64 1)) (constant w64 3))))
+                  (total (sar w64 (pop stack) (constant w64 1)))
+                  (boxed (sar w64 (pop stack) (constant w64 1)))
+                  (widetag (sar w64 (pop stack) (constant w64 1)))
+                  (index (constant w64 0)))
+              (store w64 base (or w64 (shl w64 total (constant w64 32))
+                                  (or w64 (shl w64 boxed (constant w64 8)) widetag)))
+              (loop (if (eq w64 index boxed) (exit))
+                    (set index (add w64 index (constant w64 1)))
+                    (store w64 (add w64 base (shl w64 index (constant w64 3)))
+                           (add w64 (address nil-object) (constant w64 9))))
+              (if (eq w64 widetag (constant w64 95))
+                  (push stack (add w64 base (constant w64 5)))
+                  (if (eq w64 widetag (constant w64 127))
+                      (push stack (add w64 base (constant w64 7)))
+                      (push stack (add w64 base (constant w64 9))))))))
+
+;;; Pushes boxed slot INDEX (a fixnum on the stack) of the object below it.
+(rule object-ref ()
+  :image ((opcode #x4c))
+  :action (let ((index (sar w64 (pop stack) (constant w64 1)))
+                (object (pop stack)))
+            (push stack (load w64 (add w64 (and w64 object (not w64 (constant w64 15)))
+                                       (shl w64 (add w64 index (constant w64 1)) (constant w64 3)))))))
+
+;;; Pops a value, an index and an object; stores the value in the boxed slot.
+(rule object-set ()
+  :image ((opcode #x4d))
+  :action (let ((value (pop stack))
+                (index (sar w64 (pop stack) (constant w64 1)))
+                (object (pop stack)))
+            (store w64 (add w64 (and w64 object (not w64 (constant w64 15)))
+                            (shl w64 (add w64 index (constant w64 1)) (constant w64 3)))
+                   value)
+            (push stack value)))
+
+;;; Pushes the number of boxed slots and of words after the header.
+(rule object-size ()
+  :image ((opcode #x4e))
+  :action (let ((header (load w64 (and w64 (pop stack) (not w64 (constant w64 15))))))
+            (push stack (shl w64 (and w64 (shr w64 header (constant w64 8)) (constant w64 16777215))
+                             (constant w64 1)))
+            (push stack (shl w64 (shr w64 header (constant w64 32)) (constant w64 1)))))
+
+;;; Raw access: the raw data of an object begins after its boxed slots. Pops an
+;;; octet index (a fixnum) and an object. Unchecked.
+(rule raw-ref8 ()
+  :image ((opcode #x50))
+  :action (let ((index (sar w64 (pop stack) (constant w64 1)))
+                (object (pop stack)))
+            (let ((base (and w64 object (not w64 (constant w64 15)))))
+              (push stack (shl w64 (load w8 (add w64 (add w64 base index)
+                                                     (shl w64 (add w64 (and w64 (shr w64 (load w64 base) (constant w64 8))
+                                                                                (constant w64 16777215))
+                                                                       (constant w64 1))
+                                                          (constant w64 3))))
+                               (constant w64 1))))))
+
+(rule raw-set8 ()
+  :image ((opcode #x51))
+  :action (let ((value (pop stack))
+                (index (sar w64 (pop stack) (constant w64 1)))
+                (object (pop stack)))
+            (let ((base (and w64 object (not w64 (constant w64 15)))))
+              (store w8 (add w64 (add w64 base index)
+                             (shl w64 (add w64 (and w64 (shr w64 (load w64 base) (constant w64 8))
+                                                        (constant w64 16777215))
+                                               (constant w64 1))
+                                  (constant w64 3)))
+                     (sar w64 value (constant w64 1)))
+              (push stack value))))
+
+(rule raw-ref32 ()
+  :image ((opcode #x52))
+  :action (let ((index (sar w64 (pop stack) (constant w64 1)))
+                (object (pop stack)))
+            (let ((base (and w64 object (not w64 (constant w64 15)))))
+              (push stack (shl w64 (load w32 (add w64 (add w64 base (shl w64 index (constant w64 2)))
+                                                      (shl w64 (add w64 (and w64 (shr w64 (load w64 base) (constant w64 8))
+                                                                                 (constant w64 16777215))
+                                                                        (constant w64 1))
+                                                           (constant w64 3))))
+                               (constant w64 1))))))
+
+(rule raw-set32 ()
+  :image ((opcode #x53))
+  :action (let ((value (pop stack))
+                (index (sar w64 (pop stack) (constant w64 1)))
+                (object (pop stack)))
+            (let ((base (and w64 object (not w64 (constant w64 15)))))
+              (store w32 (add w64 (add w64 base (shl w64 index (constant w64 2)))
+                              (shl w64 (add w64 (and w64 (shr w64 (load w64 base) (constant w64 8))
+                                                         (constant w64 16777215))
+                                                (constant w64 1))
+                                   (constant w64 3)))
+                     (sar w64 value (constant w64 1)))
+              (push stack value))))
+
+(rule make-character ()
+  :image ((opcode #x54))
+  :action (push stack (or w64 (shl w64 (sar w64 (pop stack) (constant w64 1)) (constant w64 8))
+                          (constant w64 11))))
+
+(rule character-code ()
+  :image ((opcode #x55))
+  :action (push stack (shl w64 (shr w64 (pop stack) (constant w64 8)) (constant w64 1))))
+
+;;; Makes a code object from an octet vector and a constants vector, both on
+;;; the stack (the octets below).
+(rule make-code ()
+  :image ((opcode #x56))
+  :action (let ((length (sar w64 (load w64 (sub w64 (peek stack 1) (constant w64 1)))
+                             (constant w64 1))))
+            (let ((words (shr w64 (add w64 length (constant w64 7)) (constant w64 3))))
+              (let ((base (call allocate (shl w64 (add w64 words (constant w64 3)) (constant w64 3))))
+                    (constants (pop stack))
+                    (octets (pop stack))
+                    (index (constant w64 0)))
+                (store w64 base (or w64 (shl w64 (add w64 words (constant w64 2)) (constant w64 32))
+                                    (constant w64 591)))
+                (store w64 (add w64 base (constant w64 8)) constants)
+                (store w64 (add w64 base (constant w64 16)) (shl w64 length (constant w64 1)))
+                (loop (if (eq w64 index length) (exit))
+                      (store w8 (add w64 (add w64 base (constant w64 24)) index)
+                             (load w8 (add w64 (add w64 octets (constant w64 7)) index)))
+                      (set index (add w64 index (constant w64 1))))
+                (push stack (add w64 base (constant w64 9)))))))
+
+;;; Fixnums. Operands that are not fixnums, and results that overflow, trap.
+
+;;; Pops two operands; when either is not a fixnum, traps with the first that
+;;; is not. Each operation below follows this pattern.
+
+(rule fixnum-add ()
+  :image ((opcode #x60))
+  :action (let ((b (pop stack)) (a (pop stack)))
+            (if (ne w64 (and w64 a (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) a (constant w64 1)) (dispatch)))
+            (if (ne w64 (and w64 b (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) b (constant w64 1)) (dispatch)))
+            (if (ne w64 (add-overflow-p w64 a b) (constant w64 0))
+                (seq (call trap (constant w64 3) a (constant w64 1)) (dispatch)))
+            (push stack (add w64 a b))))
+
+(rule fixnum-sub ()
+  :image ((opcode #x61))
+  :action (let ((b (pop stack)) (a (pop stack)))
+            (if (ne w64 (and w64 a (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) a (constant w64 1)) (dispatch)))
+            (if (ne w64 (and w64 b (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) b (constant w64 1)) (dispatch)))
+            (if (ne w64 (sub-overflow-p w64 a b) (constant w64 0))
+                (seq (call trap (constant w64 3) a (constant w64 1)) (dispatch)))
+            (push stack (sub w64 a b))))
+
+(rule fixnum-mul ()
+  :image ((opcode #x62))
+  :action (let ((b (pop stack)) (a (pop stack)))
+            (if (ne w64 (and w64 a (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) a (constant w64 1)) (dispatch)))
+            (if (ne w64 (and w64 b (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) b (constant w64 1)) (dispatch)))
+            (if (ne w64 (mul-overflow-p w64 (sar w64 a (constant w64 1)) b) (constant w64 0))
+                (seq (call trap (constant w64 3) a (constant w64 1)) (dispatch)))
+            (push stack (mul w64 (sar w64 a (constant w64 1)) b))))
+
+;;; Pushes the quotient and the remainder of truncating division.
+(rule fixnum-truncate ()
+  :image ((opcode #x63))
+  :action (let ((b (pop stack)) (a (pop stack)))
+            (if (ne w64 (and w64 a (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) a (constant w64 1)) (dispatch)))
+            (if (ne w64 (and w64 b (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) b (constant w64 1)) (dispatch)))
+            (if (eq w64 b (constant w64 0))
+                (seq (call trap (constant w64 4) a (constant w64 1)) (dispatch)))
+            (let ((x (sar w64 a (constant w64 1)))
+                  (y (sar w64 b (constant w64 1))))
+              ;; The only overflow: the most negative fixnum divided by -1.
+              (if (and w64 (eq w64 y (constant w64 -1))
+                       (eq w64 x (constant w64 -4611686018427387904)))
+                  (seq (call trap (constant w64 3) a (constant w64 1)) (dispatch)))
+              (push stack (shl w64 (div-s w64 x y) (constant w64 1)))
+              (push stack (shl w64 (rem-s w64 x y) (constant w64 1))))))
+
+(affix fixnum-comparison (lt-s le-s eq))
+
+(rule (fixnum ?compare) ()
+  :for ((?compare fixnum-comparison))
+  :image ((opcode (+ #x64 (position ?compare fixnum-comparison))))
+  :action (let ((b (pop stack)) (a (pop stack)))
+            (if (ne w64 (and w64 a (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) a (constant w64 1)) (dispatch)))
+            (if (ne w64 (and w64 b (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) b (constant w64 1)) (dispatch)))
+            (if (?compare w64 a b)
+                (push stack (add w64 (address t-object) (constant w64 9)))
+                (push stack (add w64 (address nil-object) (constant w64 9))))))
+
+(affix fixnum-logical (and or xor))
+
+(rule (fixnum-log ?op) ()
+  :for ((?op fixnum-logical))
+  :image ((opcode (+ #x68 (position ?op fixnum-logical))))
+  :action (let ((b (pop stack)) (a (pop stack)))
+            (if (ne w64 (and w64 a (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) a (constant w64 1)) (dispatch)))
+            (if (ne w64 (and w64 b (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) b (constant w64 1)) (dispatch)))
+            (push stack (?op w64 a b))))
+
+;;; Shifts a fixnum left by a positive count or right by a negative one. A left
+;;; shift whose result does not fit traps.
+(rule fixnum-shift ()
+  :image ((opcode #x6b))
+  :action (let ((count (sar w64 (pop stack) (constant w64 1)))
+                (a (pop stack)))
+            (if (ne w64 (and w64 a (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) a (constant w64 1)) (dispatch)))
+            (if (lt-s w64 count (constant w64 0))
+                (if (lt-s w64 count (constant w64 -62))
+                    (push stack (and w64 (sar w64 a (constant w64 63)) (constant w64 -2)))
+                    (push stack (and w64 (sar w64 a (neg w64 count)) (constant w64 -2))))
+                (seq (if (or w64 (lt-s w64 (constant w64 62) count)
+                             (ne w64 (sar w64 (shl w64 a count) count) a))
+                         (seq (call trap (constant w64 3) a (constant w64 1)) (dispatch)))
+                     (push stack (shl w64 a count))))))
+
+;;; System
+
+;;; Pops end, start, an octet vector and a file descriptor (fixnums); writes
+;;; the octets from start to end; pushes the result of the system call.
+(rule write-octets ()
+  :image ((opcode #x70))
+  :action (let ((end (sar w64 (pop stack) (constant w64 1)))
+                (start (sar w64 (pop stack) (constant w64 1)))
+                (vector (pop stack))
+                (descriptor (sar w64 (pop stack) (constant w64 1))))
+            (push stack (shl w64 (system-call 1 descriptor
+                                              (add w64 (add w64 vector (constant w64 7)) start)
+                                              (sub w64 end start))
+                             (constant w64 1)))))
+
+(rule read-octets ()
+  :image ((opcode #x71))
+  :action (let ((end (sar w64 (pop stack) (constant w64 1)))
+                (start (sar w64 (pop stack) (constant w64 1)))
+                (vector (pop stack))
+                (descriptor (sar w64 (pop stack) (constant w64 1))))
+            (push stack (shl w64 (system-call 0 descriptor
+                                              (add w64 (add w64 vector (constant w64 7)) start)
+                                              (sub w64 end start))
+                             (constant w64 1)))))
+
+;;; Pops mode, flags and an octet vector holding a path ended by a zero octet;
+;;; opens the file and pushes the descriptor, or a negated error number.
+(rule open-file ()
+  :image ((opcode #x72))
+  :action (let ((mode (sar w64 (pop stack) (constant w64 1)))
+                (flags (sar w64 (pop stack) (constant w64 1)))
+                (path (pop stack)))
+            (push stack (shl w64 (system-call 2 (add w64 path (constant w64 7)) flags mode)
+                             (constant w64 1)))))
+
+(rule close-file ()
+  :image ((opcode #x73))
+  :action (push stack (shl w64 (system-call 3 (sar w64 (pop stack) (constant w64 1)))
+                           (constant w64 1))))
+
+(rule collect ()
+  :image ((opcode #x74))
+  :action (seq (call collect-garbage)
+               (push stack (add w64 (address nil-object) (constant w64 9)))))
+
+(rule push-function ()
+  :image ((opcode #x75))
+  :action (push stack function))
