@@ -61,6 +61,15 @@
                         (tail-call 1))))))
 (register-test 'test-calls)
 
+(defun test-multiple-values ()
+  "Values made from a list."
+  (check "VALUES-LIST of (1 2) makes two values"
+         (= 2 (status '((push-fixnum 1) (push-fixnum 2) (push-nil) (cons) (cons)
+                        (values-list) (push-values) (halt)))))
+  (check "VALUES-LIST of NIL makes no values, and pushes NIL"
+         (= 0 (status '((push-nil) (values-list) (push-values) (halt))))))
+(register-test 'test-multiple-values)
+
 (defun test-closures ()
   "A closure over a value adds it to its argument."
   (check "a closure over 40 applied to 2 is 42"
