@@ -1151,3 +1151,104 @@
 (rule push-function ()
   :image ((opcode #x75))
   :action (push stack function))
+
+;;; Double floats: boxed objects with widetag #x6F and one raw word. An
+;;; operand that is not a double float traps with code 12. Each instruction
+;;; allocates its result before popping its operands, which keeps them safe
+;;; from the collector.
+
+(routine double-p ((object w64))
+  :action
+  (seq (if (ne w64 (and w64 object (constant w64 15)) (constant w64 9))
+           (return (constant w64 0)))
+       (return (eq w64 (and w64 (load w64 (sub w64 object (constant w64 9))) (constant w64 255))
+                   (constant w64 111)))))
+
+;;; Returns the base of a new double float holding BITS. Only for results that
+;;; do not depend on objects on the stack.
+(routine box-double ((bits w64))
+  :action
+  (let ((base (call allocate (constant w64 16))))
+    (store w64 base (constant w64 4294967407))
+    (store w64 (add w64 base (constant w64 8)) bits)
+    (return (add w64 base (constant w64 9)))))
+
+(affix double-operation (fadd fsub fmul fdiv))
+
+(rule (double ?op) ()
+  :for ((?op double-operation))
+  :image ((opcode (+ #x80 (position ?op double-operation))))
+  :action (seq (if (eq w64 (call double-p (peek stack 0)) (constant w64 0))
+                   (seq (call trap (constant w64 12) (peek stack 0) (constant w64 1)) (dispatch)))
+               (if (eq w64 (call double-p (peek stack 1)) (constant w64 0))
+                   (seq (call trap (constant w64 12) (peek stack 1) (constant w64 1)) (dispatch)))
+               (let ((base (call allocate (constant w64 16)))
+                     (b (pop stack))
+                     (a (pop stack)))
+                 (store w64 base (constant w64 4294967407))
+                 (store w64 (add w64 base (constant w64 8))
+                        (?op w64 (load w64 (sub w64 a (constant w64 1)))
+                             (load w64 (sub w64 b (constant w64 1)))))
+                 (push stack (add w64 base (constant w64 9))))))
+
+(rule double-sqrt ()
+  :image ((opcode #x84))
+  :action (seq (if (eq w64 (call double-p (peek stack 0)) (constant w64 0))
+                   (seq (call trap (constant w64 12) (peek stack 0) (constant w64 1)) (dispatch)))
+               (let ((base (call allocate (constant w64 16)))
+                     (a (pop stack)))
+                 (store w64 base (constant w64 4294967407))
+                 (store w64 (add w64 base (constant w64 8))
+                        (fsqrt w64 (load w64 (sub w64 a (constant w64 1)))))
+                 (push stack (add w64 base (constant w64 9))))))
+
+(affix double-comparison (flt fle feq))
+
+(rule (double ?compare) ()
+  :for ((?compare double-comparison))
+  :image ((opcode (+ #x85 (position ?compare double-comparison))))
+  :action (seq (if (eq w64 (call double-p (peek stack 0)) (constant w64 0))
+                   (seq (call trap (constant w64 12) (peek stack 0) (constant w64 1)) (dispatch)))
+               (if (eq w64 (call double-p (peek stack 1)) (constant w64 0))
+                   (seq (call trap (constant w64 12) (peek stack 1) (constant w64 1)) (dispatch)))
+               (let ((b (pop stack)) (a (pop stack)))
+                 (if (?compare w64 (load w64 (sub w64 a (constant w64 1)))
+                               (load w64 (sub w64 b (constant w64 1))))
+                     (push stack (add w64 (address t-object) (constant w64 9)))
+                     (push stack (add w64 (address nil-object) (constant w64 9)))))))
+
+(rule double-from-fixnum ()
+  :image ((opcode #x88))
+  :action (seq (if (ne w64 (and w64 (peek stack 0) (constant w64 1)) (constant w64 0))
+                   (seq (call trap (constant w64 1) (peek stack 0) (constant w64 1)) (dispatch)))
+               (push stack (call box-double (float w64 (sar w64 (pop stack) (constant w64 1)))))))
+
+;;; Truncates a double float toward zero; traps with code 3 when the result
+;;; is not a fixnum, or the operand is not a number.
+(rule double-truncate ()
+  :image ((opcode #x89))
+  :action (seq (if (eq w64 (call double-p (peek stack 0)) (constant w64 0))
+                   (seq (call trap (constant w64 12) (peek stack 0) (constant w64 1)) (dispatch)))
+               (let ((a (pop stack)))
+                 (let ((n (truncate-float w64 (load w64 (sub w64 a (constant w64 1))))))
+                   (if (ne w64 (sar w64 (shl w64 n (constant w64 1)) (constant w64 1)) n)
+                       (seq (call trap (constant w64 3) a (constant w64 1)) (dispatch)))
+                   (push stack (shl w64 n (constant w64 1)))))))
+
+;;; Pushes the high and the low 32 bits of a double float as fixnums.
+(rule double-bits ()
+  :image ((opcode #x8a))
+  :action (seq (if (eq w64 (call double-p (peek stack 0)) (constant w64 0))
+                   (seq (call trap (constant w64 12) (peek stack 0) (constant w64 1)) (dispatch)))
+               (let ((bits (load w64 (sub w64 (pop stack) (constant w64 1)))))
+                 (push stack (shl w64 (shr w64 bits (constant w64 32)) (constant w64 1)))
+                 (push stack (shl w64 (and w64 bits (constant w64 4294967295)) (constant w64 1))))))
+
+;;; Pops the low and the high 32 bits, as fixnums, and pushes the double float.
+(rule double-from-bits ()
+  :image ((opcode #x8b))
+  :action (let ((low (sar w64 (pop stack) (constant w64 1)))
+                (high (sar w64 (pop stack) (constant w64 1))))
+            (push stack (call box-double
+                              (or w64 (shl w64 high (constant w64 32))
+                                  (and w64 low (constant w64 4294967295)))))))
