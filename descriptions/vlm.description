@@ -1812,3 +1812,11 @@
                   (push stack cell)
                   (seq (call trap (constant w64 5) symbol (constant w64 1))
                        (dispatch))))))
+
+;;; Pops a vector of octets, of at most 256 octets, and fills it from the
+;;; entropy of the operating system; pushes its length, or a negated code of
+;;; the error. Core seeds random states made by (MAKE-RANDOM-STATE T) from it.
+(rule entropy ()
+  :image ((opcode #xb5))
+  :action (let ((out (pop stack)))
+            (call push-result (call os-entropy (call octets-address out) (call octets-length out)))))

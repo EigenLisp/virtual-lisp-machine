@@ -18,7 +18,7 @@ permissions:
 
 env:
   # The revision of the Metamachine used: its open pull request, until merged.
-  METAMACHINE_REF: main
+  METAMACHINE_REF: windows-bcrypt
 
 jobs:
   sbcl:

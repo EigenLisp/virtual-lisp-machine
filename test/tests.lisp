@@ -395,6 +395,9 @@ system of the tests."
                                   buffer (:octets "                               " 0)))))
            ;; A dotted address has at most 15 octets; -38, ENOSYS, exits with 218.
            (if (windows-p) (< 6 status 16) (= status 218))))
+  (check "32 octets of entropy are read from the system"
+         (= 32 (status '((literal-octets buffer 32) (entropy) (halt)
+                         buffer (:octets "                                ")))))
   (check "a pipe is made"
          (= 0 (status '((literal-octets pair 16) (make-pipe) (halt)
                         pair (:octets "xxxxxxxxxxxxxxxx")))))
