@@ -184,7 +184,16 @@ the result of the instruction."
                         (push-function) (global-set 0)
                         (push-fixnum 1) (car) (halt)
                         handler
-                        (argument-ref 0) (return-single))))))
+                        (argument-ref 0) (return-single)))))
+  (check "SYMBOL-FUNCTION of a symbol without a function traps with code 5 and the symbol"
+         (= 5 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil handler)
+                        (push-function) (global-set 0)
+                        (push-nil) (symbol-function) (halt)
+                        handler
+                        (argument-ref 1) (push-nil) (eq) (jump-if-nil wrong)
+                        (argument-ref 0) (return-single)
+                        wrong
+                        (push-fixnum 99) (return-single))))))
 (register-test 'test-traps)
 
 (defun test-output ()

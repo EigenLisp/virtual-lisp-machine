@@ -1798,3 +1798,16 @@
             (push stack (shl w64 (sub w64 (constant w64 67108864)
                                       (sub w64 (load w64 (add w64 state (constant w64 8))) (load w64 state)))
                              (constant w64 1)))))
+
+;;; Pops a symbol and pushes its function, from its slot 2. When the slot holds
+;;; no function, traps with code 5 and the symbol, so that an undefined function
+;;; is reported by its name; the value the handler returns is pushed instead.
+(rule symbol-function ()
+  :image ((opcode #xb4))
+  :action (let ((symbol (pop stack)))
+            (let ((cell (load w64 (add w64 (and w64 symbol (not w64 (constant w64 15)))
+                                       (constant w64 24)))))
+              (if (eq w64 (and w64 cell (constant w64 15)) (constant w64 5))
+                  (push stack cell)
+                  (seq (call trap (constant w64 5) symbol (constant w64 1))
+                       (dispatch))))))
