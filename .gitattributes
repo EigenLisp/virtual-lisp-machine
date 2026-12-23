@@ -1,0 +1,2 @@
+# The bytes of this file are what it tests: a byte-order mark and CR LF line ends.
+test/seed/byte-order-mark.lisp -text

@@ -295,6 +295,8 @@ output and exit status."
     (check "a string is copied into octets and written out"
            (string= output (format nil "Hello, EigenLisp~%")))
     (check "#\\A reads as the character of code 65" (= 65 status)))
+  (check "a byte-order mark and CR LF line ends are read past"
+         (= 23 (nth-value 2 (run-seed-file "byte-order-mark.lisp"))))
   (check "recursion 200000 deep, and a collection"
          (= 2 (nth-value 2 (run-seed-file "deep-recursion.lisp"))))
   (check "an interpreted function called with too many arguments traps with code 6"
