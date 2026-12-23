@@ -644,3 +644,12 @@
                     (return size))))
             (set count (add w64 count (constant w64 1)))
             (set element (load w64 element))))))
+
+;;; Fills LENGTH octets at BUFFER from the system's preferred generator
+;;; (BCryptGenRandom with BCRYPT_USE_SYSTEM_PREFERRED_RNG, 2); returns LENGTH, or
+;;; the negated NTSTATUS of the error.
+(routine os-entropy ((buffer w64) (length w64))
+  :action
+  (let ((status (zext w64 w32 (host-call "BCryptGenRandom" (constant w64 0) buffer length (constant w64 2)))))
+    (if (ne w64 status (constant w64 0)) (return (neg w64 status)))
+    (return length)))

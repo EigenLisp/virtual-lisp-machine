@@ -184,7 +184,16 @@ the result of the instruction."
                         (push-function) (global-set 0)
                         (push-fixnum 1) (car) (halt)
                         handler
-                        (argument-ref 0) (return-single))))))
+                        (argument-ref 0) (return-single)))))
+  (check "SYMBOL-FUNCTION of a symbol without a function traps with code 5 and the symbol"
+         (= 5 (status '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil handler)
+                        (push-function) (global-set 0)
+                        (push-nil) (symbol-function) (halt)
+                        handler
+                        (argument-ref 1) (push-nil) (eq) (jump-if-nil wrong)
+                        (argument-ref 0) (return-single)
+                        wrong
+                        (push-fixnum 99) (return-single))))))
 (register-test 'test-traps)
 
 (defun test-output ()
@@ -386,6 +395,9 @@ system of the tests."
                                   buffer (:octets "                               " 0)))))
            ;; A dotted address has at most 15 octets; -38, ENOSYS, exits with 218.
            (if (windows-p) (< 6 status 16) (= status 218))))
+  (check "32 octets of entropy are read from the system"
+         (= 32 (status '((literal-octets buffer 32) (entropy) (halt)
+                         buffer (:octets "                                ")))))
   (check "a pipe is made"
          (= 0 (status '((literal-octets pair 16) (make-pipe) (halt)
                         pair (:octets "xxxxxxxxxxxxxxxx")))))

@@ -279,3 +279,9 @@
 ;;; Name servers are read by Core from /etc/resolv.conf: ENOSYS.
 (routine os-name-server ((index w64) (out w64) (length w64))
   :action (return (constant w64 -38)))
+
+;;; Fills LENGTH octets at BUFFER, at most 256, from the entropy of the system
+;;; (getrandom, which for 256 octets or fewer fills them all once the pool is
+;;; initialized); returns LENGTH, or a negated code of the error.
+(routine os-entropy ((buffer w64) (length w64))
+  :action (return (system-call 318 buffer length (constant w64 0))))
