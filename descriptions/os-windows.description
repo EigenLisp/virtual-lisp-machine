@@ -1,0 +1,646 @@
+;;;; os-windows.description
+;;;; The operating-system layer of the VLM for Windows on x86-64.
+;;;;
+;;;; Copyright (c) 2026 The EigenLisp Contributors. MIT License.
+;;;;
+;;;; This layer defines the same routines as os-linux.description, with the
+;;;; same arguments and results, over functions of kernel32, shell32 and
+;;;; ws2_32. A negative result is a negated error code of Windows, from
+;;;; GetLastError or WSAGetLastError.
+;;;;
+;;;; Strings are passed in UTF-8 and converted to and from UTF-16 here.
+;;;;
+;;;; Descriptors are handles, except that 0, 1 and 2 stand for the standard
+;;;; input, output and error of the process, and a socket is its handle plus
+;;;; one. Handles of Windows are multiples of four, so the low bit of a
+;;;; descriptor of 3 or more tells a socket from a file.
+;;;;
+;;;; The identifier of a process returned by OS-SPAWN is a handle of the
+;;;; process, which OS-WAIT closes. A program that cannot be started is an
+;;;; error of OS-SPAWN, where on Linux it is a child that exits with status 127.
+
+(description os-windows :kind :layer :word-size 64)
+
+(data os-scratch :reserve 4096)
+(data os-count :reserve 8)
+(data os-arguments :reserve 8)
+(data os-argument-total :reserve 8)
+(data os-environment :reserve 8)
+(data os-sockets :reserve 512)
+(data os-wide-a :reserve 65536)
+(data os-wide-b :reserve 65536)
+(data os-command :reserve 65536)
+(data os-command-wide :reserve 131072)
+(data os-environment-block :reserve 65536)
+(data os-environment-wide :reserve 131072)
+(data os-startup :reserve 112)
+(data os-process :reserve 32)
+
+;;; Errors and conversions
+
+;;; The negated code of the last error of the calling thread.
+(routine host-error ()
+  :action (return (neg w64 (zext w64 w32 (host-call "GetLastError")))))
+
+;;; The negated code of the last error of a function of ws2_32.
+(routine socket-error ()
+  :action (return (neg w64 (zext w64 w32 (host-call "WSAGetLastError")))))
+
+;;; 0 when VALUE, the BOOL result of a function, is true; otherwise the
+;;; negated code of the error.
+(routine bool-result ((value w64))
+  :action
+  (seq (if (eq w64 (zext w64 w32 value) (constant w64 0)) (return (call host-error)))
+       (return (constant w64 0))))
+
+;;; Converts the UTF-8 string SOURCE, ended by a zero octet, to UTF-16 at OUT,
+;;; ended by a zero unit; returns the number of units with the zero, or 0 on
+;;; failure.
+(routine wide-from ((source w64) (out w64))
+  :action (return (zext w64 w32 (host-call "MultiByteToWideChar" (constant w64 65001) (constant w64 0)
+                                           source (constant w64 -1) out (constant w64 32768)))))
+
+;;; The number of units of the UTF-16 string SOURCE, before its zero unit.
+(routine wide-length ((source w64))
+  :action
+  (let ((count (constant w64 0)))
+    (loop (if (eq w64 (load w16 (add w64 source (shl w64 count (constant w64 1)))) (constant w64 0)) (exit))
+          (set count (add w64 count (constant w64 1))))
+    (return count)))
+
+;;; Converts COUNT units of the UTF-16 string SOURCE to UTF-8; copies the
+;;; octets to OUT when they fit in LENGTH octets, and returns their number.
+(routine utf8-from-wide ((source w64) (count w64) (out w64) (length w64))
+  :action
+  (let ((required (zext w64 w32 (host-call "WideCharToMultiByte" (constant w64 65001) (constant w64 0)
+                                           source count (constant w64 0) (constant w64 0)
+                                           (constant w64 0) (constant w64 0)))))
+    (if (le-u w64 required length)
+        (host-call "WideCharToMultiByte" (constant w64 65001) (constant w64 0) source count
+                   out length (constant w64 0) (constant w64 0)))
+    (return required)))
+
+;;; Descriptors
+
+;;; True when DESCRIPTOR is a socket.
+(routine socket-p ((descriptor w64))
+  :action
+  (seq (if (lt-u w64 descriptor (constant w64 3)) (return (constant w64 0)))
+       (return (and w64 descriptor (constant w64 1)))))
+
+;;; The handle of DESCRIPTOR, which is not a socket.
+(routine handle-of ((descriptor w64))
+  :action
+  (seq (if (lt-u w64 descriptor (constant w64 3))
+           (return (host-call "GetStdHandle" (sub w64 (constant w64 -10) descriptor))))
+       (return descriptor)))
+
+;;; The general routines
+
+;;; Called by START; Windows passes nothing at entry, and ENTRY is ignored.
+;;; Sets the code pages of the console to UTF-8, starts ws2_32, and keeps the
+;;; arguments and the environment of the process.
+(routine os-initialize ((entry w64))
+  :action
+  (seq (host-call "SetConsoleOutputCP" (constant w64 65001))
+       (host-call "SetConsoleCP" (constant w64 65001))
+       (host-call "WSAStartup" (constant w64 514) (address os-sockets))
+       (store w64 (address os-arguments)
+              (host-call "CommandLineToArgvW" (host-call "GetCommandLineW") (address os-count)))
+       (store w64 (address os-argument-total) (load w32 (address os-count)))
+       (store w64 (address os-environment) (host-call "GetEnvironmentStringsW"))
+       (return (constant w64 0))))
+
+(routine os-host () :action (return (constant w64 1)))
+
+(routine os-exit ((status w64))
+  :action (seq (host-call "ExitProcess" status) (return (constant w64 0))))
+
+(routine os-read ((descriptor w64) (buffer w64) (length w64))
+  :action
+  (seq (if (ne w64 (call socket-p descriptor) (constant w64 0))
+           (let ((count (sext w64 w32 (host-call "recv" (sub w64 descriptor (constant w64 1))
+                                                 buffer length (constant w64 0)))))
+             (if (lt-s w64 count (constant w64 0)) (return (call socket-error)))
+             (return count)))
+       (store w64 (address os-count) (constant w64 0))
+       (if (eq w64 (zext w64 w32 (host-call "ReadFile" (call handle-of descriptor) buffer length
+                                            (address os-count) (constant w64 0)))
+               (constant w64 0))
+           (let ((error (call host-error)))
+             ;; ERROR_BROKEN_PIPE: the writer of a pipe has closed it, the
+             ;; end of the input.
+             (if (eq w64 error (constant w64 -109)) (return (constant w64 0)))
+             (return error)))
+       (return (load w32 (address os-count)))))
+
+(routine os-write ((descriptor w64) (buffer w64) (length w64))
+  :action
+  (seq (if (ne w64 (call socket-p descriptor) (constant w64 0))
+           (let ((count (sext w64 w32 (host-call "send" (sub w64 descriptor (constant w64 1))
+                                                 buffer length (constant w64 0)))))
+             (if (lt-s w64 count (constant w64 0)) (return (call socket-error)))
+             (return count)))
+       (store w64 (address os-count) (constant w64 0))
+       (if (eq w64 (zext w64 w32 (host-call "WriteFile" (call handle-of descriptor) buffer length
+                                            (address os-count) (constant w64 0)))
+               (constant w64 0))
+           (return (call host-error)))
+       (return (load w32 (address os-count)))))
+
+;;; The modes are those of os-linux.description. A file opened to append is
+;;; positioned at its end when it is opened.
+(routine os-open ((path w64) (mode w64))
+  :action
+  (let ((access (constant w64 0))
+        (disposition (constant w64 3)))
+    ;; GENERIC_READ and GENERIC_WRITE.
+    (if (ne w64 (and w64 mode (constant w64 1)) (constant w64 0))
+        (set access (or w64 access (constant w64 2147483648))))
+    (if (ne w64 (and w64 mode (constant w64 2)) (constant w64 0))
+        (set access (or w64 access (constant w64 1073741824))))
+    ;; CREATE_NEW, CREATE_ALWAYS, OPEN_ALWAYS, TRUNCATE_EXISTING, or
+    ;; OPEN_EXISTING.
+    (if (ne w64 (and w64 mode (constant w64 32)) (constant w64 0))
+        (set disposition (constant w64 1))
+        (if (ne w64 (and w64 mode (constant w64 4)) (constant w64 0))
+            (if (ne w64 (and w64 mode (constant w64 8)) (constant w64 0))
+                (set disposition (constant w64 2))
+                (set disposition (constant w64 4)))
+            (if (ne w64 (and w64 mode (constant w64 8)) (constant w64 0))
+                (set disposition (constant w64 5)))))
+    (if (eq w64 (call wide-from path (address os-wide-a)) (constant w64 0)) (return (call host-error)))
+    ;; Shared for reading, writing and deletion, as files are on Linux.
+    (let ((handle (host-call "CreateFileW" (address os-wide-a) access (constant w64 7) (constant w64 0)
+                             disposition (constant w64 128) (constant w64 0))))
+      (if (eq w64 handle (constant w64 -1)) (return (call host-error)))
+      (if (ne w64 (and w64 mode (constant w64 16)) (constant w64 0))
+          (host-call "SetFilePointerEx" handle (constant w64 0) (constant w64 0) (constant w64 2)))
+      (return handle))))
+
+(routine os-close ((descriptor w64))
+  :action
+  (seq (if (ne w64 (call socket-p descriptor) (constant w64 0))
+           (seq (if (ne w64 (zext w64 w32 (host-call "closesocket" (sub w64 descriptor (constant w64 1))))
+                        (constant w64 0))
+                    (return (call socket-error)))
+                (return (constant w64 0))))
+       (return (call bool-result (host-call "CloseHandle" (call handle-of descriptor))))))
+
+;;; WHENCE: 0 from the start, 1 from the current position, 2 from the end, as
+;;; FILE_BEGIN, FILE_CURRENT and FILE_END.
+(routine os-seek ((descriptor w64) (offset w64) (whence w64))
+  :action
+  (seq (if (eq w64 (zext w64 w32 (host-call "SetFilePointerEx" (call handle-of descriptor) offset
+                                            (address os-count) whence))
+               (constant w64 0))
+           (return (call host-error)))
+       (return (load w64 (address os-count)))))
+
+;;; Fills the three words at OUT, as on Linux, from the attributes of the file:
+;;; WIN32_FILE_ATTRIBUTE_DATA. Its times count units of 100 nanoseconds since
+;;; 1601.
+(routine os-file-status ((path w64) (out w64))
+  :action
+  (let ((data (address os-scratch)))
+    (if (eq w64 (call wide-from path (address os-wide-a)) (constant w64 0)) (return (call host-error)))
+    (if (eq w64 (zext w64 w32 (host-call "GetFileAttributesExW" (address os-wide-a) (constant w64 0) data))
+            (constant w64 0))
+        (return (call host-error)))
+    ;; FILE_ATTRIBUTE_DIRECTORY.
+    (if (ne w64 (and w64 (load w32 data) (constant w64 16)) (constant w64 0))
+        (store w64 out (constant w64 2))
+        (store w64 out (constant w64 1)))
+    (store w64 (add w64 out (constant w64 8))
+           (or w64 (shl w64 (load w32 (add w64 data (constant w64 28))) (constant w64 32))
+               (load w32 (add w64 data (constant w64 32)))))
+    (store w64 (add w64 out (constant w64 16))
+           (mul w64 (sub w64 (load w64 (add w64 data (constant w64 20))) (constant w64 116444736000000000))
+                (constant w64 100)))
+    (return (constant w64 0))))
+
+(routine os-delete-file ((path w64))
+  :action
+  (seq (if (eq w64 (call wide-from path (address os-wide-a)) (constant w64 0)) (return (call host-error)))
+       (return (call bool-result (host-call "DeleteFileW" (address os-wide-a))))))
+
+;;; MOVEFILE_REPLACE_EXISTING, as rename does on Linux.
+(routine os-rename ((from w64) (to w64))
+  :action
+  (seq (if (eq w64 (call wide-from from (address os-wide-a)) (constant w64 0)) (return (call host-error)))
+       (if (eq w64 (call wide-from to (address os-wide-b)) (constant w64 0)) (return (call host-error)))
+       (return (call bool-result (host-call "MoveFileExW" (address os-wide-a) (address os-wide-b)
+                                            (constant w64 1))))))
+
+(routine os-make-directory ((path w64))
+  :action
+  (seq (if (eq w64 (call wide-from path (address os-wide-a)) (constant w64 0)) (return (call host-error)))
+       (return (call bool-result (host-call "CreateDirectoryW" (address os-wide-a) (constant w64 0))))))
+
+(routine os-remove-directory ((path w64))
+  :action
+  (seq (if (eq w64 (call wide-from path (address os-wide-a)) (constant w64 0)) (return (call host-error)))
+       (return (call bool-result (host-call "RemoveDirectoryW" (address os-wide-a))))))
+
+(routine os-change-directory ((path w64))
+  :action
+  (seq (if (eq w64 (call wide-from path (address os-wide-a)) (constant w64 0)) (return (call host-error)))
+       (return (call bool-result (host-call "SetCurrentDirectoryW" (address os-wide-a))))))
+
+;;; Returns the length of the path of the current directory in UTF-8, copied
+;;; to OUT when it fits in LENGTH octets.
+(routine os-current-directory ((out w64) (length w64))
+  :action
+  (let ((count (zext w64 w32 (host-call "GetCurrentDirectoryW" (constant w64 32768) (address os-wide-a)))))
+    (if (eq w64 count (constant w64 0)) (return (call host-error)))
+    (return (call utf8-from-wide (address os-wide-a) count out length))))
+
+;;; A handle of a directory is a record of 608 octets allocated from the heap
+;;; of the process: the handle of the search, a word that is 1 while an entry
+;;; found by the search has not yet been read, and its WIN32_FIND_DATAW, whose
+;;; name begins 44 octets in.
+(routine os-open-directory ((path w64))
+  :action
+  (let ((count (call wide-from path (address os-wide-a))))
+    (if (eq w64 count (constant w64 0)) (return (call host-error)))
+    ;; The pattern of the search: the path, a separator unless it ends with
+    ;; one, and an asterisk.
+    (let ((end (add w64 (address os-wide-a) (shl w64 (sub w64 count (constant w64 1)) (constant w64 1)))))
+      (if (le-u w64 (constant w64 2) count)
+          (let ((last (load w16 (sub w64 end (constant w64 2)))))
+            (if (ne w64 last (constant w64 47))
+                (if (ne w64 last (constant w64 92))
+                    (seq (store w16 end (constant w64 92)) (set end (add w64 end (constant w64 2))))))))
+      (store w16 end (constant w64 42))
+      (store w16 (add w64 end (constant w64 2)) (constant w64 0)))
+    (let ((record (host-call "HeapAlloc" (host-call "GetProcessHeap") (constant w64 8) (constant w64 608))))
+      (if (eq w64 record (constant w64 0)) (return (constant w64 -8)))
+      (let ((search (host-call "FindFirstFileW" (address os-wide-a) (add w64 record (constant w64 16)))))
+        (if (eq w64 search (constant w64 -1))
+            (let ((error (call host-error)))
+              (host-call "HeapFree" (host-call "GetProcessHeap") (constant w64 0) record)
+              (return error)))
+        (store w64 record search)
+        (store w64 (add w64 record (constant w64 8)) (constant w64 1))
+        (return record)))))
+
+;;; Copies the names of the next entries of the directory HANDLE to OUT, each
+;;; ended by a zero octet, while LENGTH leaves room for a name of the longest
+;;; kind; returns their length, 0 at the end of the directory.
+(routine os-read-directory ((handle w64) (out w64) (length w64))
+  :action
+  (let ((written (constant w64 0)))
+    (loop (if (eq w64 (load w64 (add w64 handle (constant w64 8))) (constant w64 0)) (exit))
+          (if (lt-u w64 (sub w64 length written) (constant w64 1024)) (exit))
+          (let ((name (add w64 handle (constant w64 60))))
+            (set written (add w64 written
+                              (call utf8-from-wide name (call wide-length name) (add w64 out written)
+                                    (sub w64 (sub w64 length written) (constant w64 1)))))
+            (store w8 (add w64 out written) (constant w64 0))
+            (set written (add w64 written (constant w64 1))))
+          (if (eq w64 (zext w64 w32 (host-call "FindNextFileW" (load w64 handle) (add w64 handle (constant w64 16))))
+                  (constant w64 0))
+              (store w64 (add w64 handle (constant w64 8)) (constant w64 0))))
+    (return written)))
+
+(routine os-close-directory ((handle w64))
+  :action
+  (seq (host-call "FindClose" (load w64 handle))
+       (host-call "HeapFree" (host-call "GetProcessHeap") (constant w64 0) handle)
+       (return (constant w64 0))))
+
+;;; Time
+
+;;; KIND: 0 real time, 1 monotonic time; returns nanoseconds. Real time counts
+;;; from 1970, as on Linux.
+(routine os-clock ((kind w64))
+  :action
+  (let ((time (address os-scratch)))
+    (if (eq w64 kind (constant w64 0))
+        (seq (host-call "GetSystemTimePreciseAsFileTime" time)
+             (return (mul w64 (sub w64 (load w64 time) (constant w64 116444736000000000))
+                          (constant w64 100)))))
+    (host-call "QueryPerformanceCounter" time)
+    (host-call "QueryPerformanceFrequency" (add w64 time (constant w64 8)))
+    (let ((counter (load w64 time))
+          (frequency (load w64 (add w64 time (constant w64 8)))))
+      (return (add w64 (mul w64 (div-u w64 counter frequency) (constant w64 1000000000))
+                   (div-u w64 (mul w64 (rem-u w64 counter frequency) (constant w64 1000000000))
+                          frequency))))))
+
+;;; Sleeps for at least NANOSECONDS, in whole milliseconds.
+(routine os-sleep ((nanoseconds w64))
+  :action
+  (seq (host-call "Sleep" (div-u w64 (add w64 nanoseconds (constant w64 999999)) (constant w64 1000000)))
+       (return (constant w64 0))))
+
+;;; The arguments and the environment of the process
+
+(routine os-argument-count ()
+  :action (return (load w64 (address os-argument-total))))
+
+(routine os-argument ((index w64) (out w64) (length w64))
+  :action
+  (seq (if (le-u w64 (load w64 (address os-argument-total)) index) (return (constant w64 -87)))
+       (let ((argument (load w64 (add w64 (load w64 (address os-arguments)) (shl w64 index (constant w64 3))))))
+         (return (call utf8-from-wide argument (call wide-length argument) out length)))))
+
+;;; The address of the entry INDEX of the environment, or 0 when there are
+;;; fewer entries. The entries follow one another, each ended by a zero unit,
+;;; and an empty entry ends them.
+(routine environment-entry-address ((index w64))
+  :action
+  (let ((entry (load w64 (address os-environment)))
+        (count (constant w64 0)))
+    (loop (if (eq w64 (load w16 entry) (constant w64 0)) (return (constant w64 0)))
+          (if (eq w64 count index) (return entry))
+          (set entry (add w64 entry (shl w64 (add w64 (call wide-length entry) (constant w64 1)) (constant w64 1))))
+          (set count (add w64 count (constant w64 1))))))
+
+(routine os-environment-count ()
+  :action
+  (let ((count (constant w64 0)))
+    (loop (if (eq w64 (call environment-entry-address count) (constant w64 0)) (exit))
+          (set count (add w64 count (constant w64 1))))
+    (return count)))
+
+(routine os-environment-entry ((index w64) (out w64) (length w64))
+  :action
+  (let ((entry (call environment-entry-address index)))
+    (if (eq w64 entry (constant w64 0)) (return (constant w64 -87)))
+    (return (call utf8-from-wide entry (call wide-length entry) out length))))
+
+;;; Processes
+
+;;; Makes a pipe; stores its handles for reading and for writing in the two
+;;; words at OUT. Neither is inherited until OS-SPAWN passes it to a child.
+(routine os-pipe ((out w64))
+  :action (return (call bool-result (host-call "CreatePipe" out (add w64 out (constant w64 8))
+                                               (constant w64 0) (constant w64 0)))))
+
+;;; Stores the octet OCTET at AT; returns the next address.
+(routine put-octet ((at w64) (octet w64))
+  :action (seq (store w8 at octet) (return (add w64 at (constant w64 1)))))
+
+;;; Stores COUNT backslashes at AT; returns the next address.
+(routine put-backslashes ((at w64) (count w64))
+  :action
+  (let ((next at) (index (constant w64 0)))
+    (loop (if (eq w64 index count) (exit))
+          (set next (call put-octet next (constant w64 92)))
+          (set index (add w64 index (constant w64 1))))
+    (return next)))
+
+;;; Stores the argument SOURCE, a string ended by a zero octet, at AT as the
+;;; parser of the command lines of Microsoft's C runtime reads it back:
+;;; quoted when it is empty or holds a space, a tab or a quotation mark, with
+;;; the backslashes before a quotation mark or the closing quotation mark
+;;; doubled and each quotation mark escaped. Returns the next address.
+(routine put-argument ((source w64) (at w64))
+  :action
+  (let ((quoted (constant w64 0))
+        (index (constant w64 0))
+        (next at))
+    (if (eq w64 (load w8 source) (constant w64 0)) (set quoted (constant w64 1)))
+    (loop (let ((octet (load w8 (add w64 source index))))
+            (if (eq w64 octet (constant w64 0)) (exit))
+            (if (eq w64 octet (constant w64 32)) (set quoted (constant w64 1)))
+            (if (eq w64 octet (constant w64 9)) (set quoted (constant w64 1)))
+            (if (eq w64 octet (constant w64 34)) (set quoted (constant w64 1)))
+            (set index (add w64 index (constant w64 1)))))
+    (if (eq w64 quoted (constant w64 0))
+        (seq (set index (constant w64 0))
+             (loop (let ((octet (load w8 (add w64 source index))))
+                     (if (eq w64 octet (constant w64 0)) (exit))
+                     (set next (call put-octet next octet))
+                     (set index (add w64 index (constant w64 1)))))
+             (return next)))
+    (set next (call put-octet next (constant w64 34)))
+    (let ((slashes (constant w64 0)))
+      (set index (constant w64 0))
+      (loop (let ((octet (load w8 (add w64 source index))))
+              (if (eq w64 octet (constant w64 0)) (exit))
+              (if (eq w64 octet (constant w64 92))
+                  (set slashes (add w64 slashes (constant w64 1)))
+                  (seq (if (eq w64 octet (constant w64 34))
+                           (set next (call put-backslashes next
+                                           (add w64 (shl w64 slashes (constant w64 1)) (constant w64 1))))
+                           (set next (call put-backslashes next slashes)))
+                       (set slashes (constant w64 0))
+                       (set next (call put-octet next octet))))
+              (set index (add w64 index (constant w64 1)))))
+      (set next (call put-backslashes next (shl w64 slashes (constant w64 1)))))
+    (return (call put-octet next (constant w64 34)))))
+
+;;; The handle for the standard stream NUMBER, 0 to 2, of a child: that of
+;;; DESCRIPTOR, or of this process when DESCRIPTOR is -1. The handle is made
+;;; inheritable.
+(routine child-handle ((descriptor w64) (number w64))
+  :action
+  (let ((handle (constant w64 0)))
+    (if (lt-s w64 descriptor (constant w64 0))
+        (set handle (call handle-of number))
+        (set handle (call handle-of descriptor)))
+    ;; HANDLE_FLAG_INHERIT.
+    (host-call "SetHandleInformation" handle (constant w64 1) (constant w64 1))
+    (return handle)))
+
+;;; Runs the program at PATH with the arguments ARGV and the environment ENVP,
+;;; null-terminated arrays of strings; INPUT, OUTPUT and ERROR are descriptors
+;;; for its standard streams, or -1 to share those of this process. Returns a
+;;; handle of the process.
+(routine os-spawn ((path w64) (argv w64) (envp w64) (input w64) (output w64) (error w64))
+  :action
+  (let ((at (address os-command))
+        (index (constant w64 0))
+        (startup (address os-startup)))
+    ;; The command line, from the arguments.
+    (loop (let ((argument (load w64 (add w64 argv (shl w64 index (constant w64 3))))))
+            (if (eq w64 argument (constant w64 0)) (exit))
+            (if (ne w64 index (constant w64 0)) (set at (call put-octet at (constant w64 32))))
+            (set at (call put-argument argument at))
+            (set index (add w64 index (constant w64 1)))))
+    (call put-octet at (constant w64 0))
+    (if (eq w64 (call wide-from (address os-command) (address os-command-wide)) (constant w64 0))
+        (return (call host-error)))
+    ;; The environment: its entries, each ended by a zero octet, then two zero
+    ;; octets, converted as a whole.
+    (set at (address os-environment-block))
+    (set index (constant w64 0))
+    (loop (let ((entry (load w64 (add w64 envp (shl w64 index (constant w64 3))))))
+            (if (eq w64 entry (constant w64 0)) (exit))
+            (let ((source entry))
+              (loop (let ((octet (load w8 source)))
+                      (set at (call put-octet at octet))
+                      (if (eq w64 octet (constant w64 0)) (exit))
+                      (set source (add w64 source (constant w64 1))))))
+            (set index (add w64 index (constant w64 1)))))
+    (set at (call put-octet at (constant w64 0)))
+    (set at (call put-octet at (constant w64 0)))
+    (if (eq w64 (zext w64 w32 (host-call "MultiByteToWideChar" (constant w64 65001) (constant w64 0)
+                                         (address os-environment-block)
+                                         (sub w64 at (address os-environment-block))
+                                         (address os-environment-wide) (constant w64 65536)))
+            (constant w64 0))
+        (return (call host-error)))
+    (if (eq w64 (call wide-from path (address os-wide-a)) (constant w64 0)) (return (call host-error)))
+    ;; STARTUPINFOW, with STARTF_USESTDHANDLES and the three handles.
+    (set index (constant w64 0))
+    (loop (if (eq w64 index (constant w64 112)) (exit))
+          (store w64 (add w64 startup index) (constant w64 0))
+          (set index (add w64 index (constant w64 8))))
+    (store w32 startup (constant w64 104))
+    (store w32 (add w64 startup (constant w64 60)) (constant w64 256))
+    (store w64 (add w64 startup (constant w64 80)) (call child-handle input (constant w64 0)))
+    (store w64 (add w64 startup (constant w64 88)) (call child-handle output (constant w64 1)))
+    (store w64 (add w64 startup (constant w64 96)) (call child-handle error (constant w64 2)))
+    ;; Inheriting handles, with CREATE_UNICODE_ENVIRONMENT.
+    (let ((result (call bool-result
+                        (host-call "CreateProcessW" (address os-wide-a) (address os-command-wide)
+                                   (constant w64 0) (constant w64 0) (constant w64 1) (constant w64 1024)
+                                   (address os-environment-wide) (constant w64 0)
+                                   startup (address os-process)))))
+      ;; The handles given for the child are no longer inherited by others.
+      (if (le-s w64 (constant w64 0) input)
+          (host-call "SetHandleInformation" (load w64 (add w64 startup (constant w64 80)))
+                     (constant w64 1) (constant w64 0)))
+      (if (le-s w64 (constant w64 0) output)
+          (host-call "SetHandleInformation" (load w64 (add w64 startup (constant w64 88)))
+                     (constant w64 1) (constant w64 0)))
+      (if (le-s w64 (constant w64 0) error)
+          (host-call "SetHandleInformation" (load w64 (add w64 startup (constant w64 96)))
+                     (constant w64 1) (constant w64 0)))
+      (if (lt-s w64 result (constant w64 0)) (return result))
+      (host-call "CloseHandle" (load w64 (add w64 (address os-process) (constant w64 8))))
+      (return (load w64 (address os-process))))))
+
+;;; Waits for the process of the handle PROCESS; returns its exit code, and
+;;; closes the handle.
+(routine os-wait ((process w64))
+  :action
+  (seq (host-call "WaitForSingleObject" process (constant w64 4294967295))
+       (if (eq w64 (zext w64 w32 (host-call "GetExitCodeProcess" process (address os-count)))
+               (constant w64 0))
+           (return (call host-error)))
+       (host-call "CloseHandle" process)
+       (return (load w32 (address os-count)))))
+
+;;; Sockets: IPv4. ADDRESS is the address of four octets. The handle of a
+;;; socket is its descriptor minus one.
+
+;;; Fills the struct sockaddr_in at OUT for ADDRESS and PORT.
+(routine socket-address ((out w64) (address w64) (port w64))
+  :action
+  (seq (store w64 out (constant w64 0))
+       (store w64 (add w64 out (constant w64 8)) (constant w64 0))
+       (store w16 out (constant w64 2))
+       (store w8 (add w64 out (constant w64 2)) (shr w64 port (constant w64 8)))
+       (store w8 (add w64 out (constant w64 3)) (and w64 port (constant w64 255)))
+       (store w32 (add w64 out (constant w64 4)) (load w32 address))
+       (return (constant w64 0))))
+
+;;; A new socket of TYPE (1 a stream, 2 datagrams) and PROTOCOL, as a
+;;; descriptor, or the negated code of the error.
+(routine new-socket ((type w64) (protocol w64))
+  :action
+  (let ((socket (host-call "socket" (constant w64 2) type protocol)))
+    (if (eq w64 socket (constant w64 -1)) (return (call socket-error)))
+    (return (add w64 socket (constant w64 1)))))
+
+(routine os-socket-connect ((address w64) (port w64))
+  :action
+  (let ((socket (call new-socket (constant w64 1) (constant w64 6)))
+        (name (address os-scratch)))
+    (if (lt-s w64 socket (constant w64 0)) (return socket))
+    (call socket-address name address port)
+    (if (ne w64 (zext w64 w32 (host-call "connect" (sub w64 socket (constant w64 1)) name (constant w64 16)))
+            (constant w64 0))
+        (let ((error (call socket-error)))
+          (host-call "closesocket" (sub w64 socket (constant w64 1)))
+          (return error)))
+    (return socket)))
+
+(routine os-socket-listen ((address w64) (port w64) (backlog w64))
+  :action
+  (let ((socket (call new-socket (constant w64 1) (constant w64 6)))
+        (name (address os-scratch)))
+    (if (lt-s w64 socket (constant w64 0)) (return socket))
+    (call socket-address name address port)
+    (if (ne w64 (zext w64 w32 (host-call "bind" (sub w64 socket (constant w64 1)) name (constant w64 16)))
+            (constant w64 0))
+        (let ((error (call socket-error)))
+          (host-call "closesocket" (sub w64 socket (constant w64 1)))
+          (return error)))
+    (if (ne w64 (zext w64 w32 (host-call "listen" (sub w64 socket (constant w64 1)) backlog))
+            (constant w64 0))
+        (let ((error (call socket-error)))
+          (host-call "closesocket" (sub w64 socket (constant w64 1)))
+          (return error)))
+    (return socket)))
+
+(routine os-socket-accept ((socket w64))
+  :action
+  (let ((connection (host-call "accept" (sub w64 socket (constant w64 1)) (constant w64 0) (constant w64 0))))
+    (if (eq w64 connection (constant w64 -1)) (return (call socket-error)))
+    (return (add w64 connection (constant w64 1)))))
+
+(routine os-socket-local-port ((socket w64))
+  :action
+  (let ((name (address os-scratch)))
+    (store w64 (add w64 name (constant w64 16)) (constant w64 16))
+    (if (ne w64 (zext w64 w32 (host-call "getsockname" (sub w64 socket (constant w64 1)) name
+                                         (add w64 name (constant w64 16))))
+            (constant w64 0))
+        (return (call socket-error)))
+    (return (or w64 (shl w64 (load w8 (add w64 name (constant w64 2))) (constant w64 8))
+                (load w8 (add w64 name (constant w64 3)))))))
+
+(routine os-udp-socket ()
+  :action (return (call new-socket (constant w64 2) (constant w64 17))))
+
+(routine os-send-to ((socket w64) (buffer w64) (length w64) (address w64) (port w64))
+  :action
+  (let ((name (address os-scratch)))
+    (call socket-address name address port)
+    (let ((count (sext w64 w32 (host-call "sendto" (sub w64 socket (constant w64 1)) buffer length
+                                          (constant w64 0) name (constant w64 16)))))
+      (if (lt-s w64 count (constant w64 0)) (return (call socket-error)))
+      (return count))))
+
+(routine os-receive ((socket w64) (buffer w64) (length w64))
+  :action
+  (let ((count (sext w64 w32 (host-call "recv" (sub w64 socket (constant w64 1)) buffer length
+                                        (constant w64 0)))))
+    (if (lt-s w64 count (constant w64 0)) (return (call socket-error)))
+    (return count)))
+
+;;; Name servers
+
+;;; Copies the dotted address of the name server INDEX of the host to OUT, when
+;;; it fits in LENGTH octets, and returns its length; ERROR_NO_MORE_ITEMS when
+;;; there are fewer servers. The servers are the list of IP_ADDR_STRING from
+;;; GetNetworkParams: the list begins 272 octets into FIXED_INFO, each element
+;;; holding the next element at 0 and the address, ended by a zero octet, at 8.
+(routine os-name-server ((index w64) (out w64) (length w64))
+  :action
+  (let ((information (address os-scratch))
+        (count (constant w64 0)))
+    (store w64 (address os-count) (constant w64 4096))
+    (let ((result (zext w64 w32 (host-call "GetNetworkParams" information (address os-count)))))
+      (if (ne w64 result (constant w64 0)) (return (neg w64 result))))
+    (let ((element (add w64 information (constant w64 272))))
+      (loop (if (eq w64 element (constant w64 0)) (return (constant w64 -259)))
+            (let ((address (add w64 element (constant w64 8))))
+              (if (eq w64 (load w8 address) (constant w64 0)) (return (constant w64 -259)))
+              (if (eq w64 count index)
+                  (let ((size (constant w64 0)))
+                    (loop (if (eq w64 (load w8 (add w64 address size)) (constant w64 0)) (exit))
+                          (set size (add w64 size (constant w64 1))))
+                    (if (le-u w64 size length)
+                        (let ((at (constant w64 0)))
+                          (loop (if (eq w64 at size) (exit))
+                                (store w8 (add w64 out at) (load w8 (add w64 address at)))
+                                (set at (add w64 at (constant w64 1))))))
+                    (return size))))
+            (set count (add w64 count (constant w64 1)))
+            (set element (load w64 element))))))

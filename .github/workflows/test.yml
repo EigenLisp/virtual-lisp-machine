@@ -1,6 +1,8 @@
 # Builds the kernel of the EigenLisp VLM with the EigenLisp Metamachine and
-# runs the tests on it, on SBCL on x86-64 Linux. The repositories are cloned
-# with git directly, since they use SHA-256 object names.
+# runs the tests on it, on SBCL on x86-64 Linux: once with the layer of Linux,
+# and once with the layer of Windows, the kernel built with the MinGW-w64
+# binutils and run under Wine. The repositories are cloned with git directly,
+# since they use SHA-256 object names.
 #
 # Copyright (c) 2026 The EigenLisp Contributors. MIT License.
 
@@ -15,14 +17,17 @@ permissions:
   contents: read
 
 env:
-  # The revision of the Metamachine used. The proof of concept of the VLM
-  # depends on that of the Metamachine until both are merged.
-  METAMACHINE_REF: proof-of-concept
+  # The revision of the Metamachine used: its open pull request, until merged.
+  METAMACHINE_REF: system-call-block
 
 jobs:
   sbcl:
-    name: SBCL on x86-64 Linux
+    name: SBCL, the kernel for x86-64 ${{ matrix.os }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows]
     steps:
       - name: Clone the repositories
         env:
@@ -35,7 +40,25 @@ jobs:
           git clone -q -b "$METAMACHINE_REF" "$SERVER/EigenLisp/metamachine.git" metamachine
       - name: Install SBCL
         run: sudo apt-get update -q && sudo apt-get install -y -q sbcl
+      - name: Install the MinGW-w64 binutils and Wine
+        if: matrix.os == 'windows'
+        run: |
+          sudo apt-get install -y -q binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev wine64
+          # Wine runs with a clean environment and a prefix of its own. Its
+          # 64-bit loader is wine64 in older packages and wine in newer ones.
+          cat > "$RUNNER_TEMP/wine.sh" <<'SCRIPT'
+          #!/bin/sh
+          W=/usr/lib/wine/wine64
+          [ -x "$W" ] || W=$(command -v wine64 || command -v wine)
+          exec env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$HOME/.wine64" WINEDEBUG=-all "$W" "$@"
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/wine.sh"
+          "$RUNNER_TEMP/wine.sh" --version
+          "$RUNNER_TEMP/wine.sh" wineboot -i || true
+          echo "EIGL_WINE=$RUNNER_TEMP/wine.sh" >> "$GITHUB_ENV"
       - name: Run the tests
+        env:
+          EIGL_VLM_OS: ${{ matrix.os }}
         run: |
           sbcl --non-interactive \
                --eval '(require "asdf")' \

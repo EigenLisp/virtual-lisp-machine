@@ -1,0 +1,281 @@
+;;;; os-linux.description
+;;;; The operating-system layer of the VLM for Linux on x86-64.
+;;;;
+;;;; Copyright (c) 2026 The EigenLisp Contributors. MIT License.
+;;;;
+;;;; The instructions of the VLM reach the host only through the routines of a
+;;;; layer like this one, whose names begin with OS-. Each routine takes raw
+;;;; words: integers, and addresses of octets in the heap or of strings ended
+;;;; by a zero octet. Each returns a word; a negative word is a negated error
+;;;; number of the host. This layer makes system calls of Linux.
+;;;;
+;;;; Modes of OS-OPEN, as bits: 1 read, 2 write, 4 create, 8 truncate, 16
+;;;; append, 32 create only if the file does not exist.
+;;;;
+;;;; OS-FILE-STATUS fills three words: the kind (1 a file, 2 a directory, 3
+;;;; another kind), the size in octets, and the time of the last modification
+;;;; in nanoseconds since 1970.
+
+(description os-linux :kind :layer :word-size 64)
+
+(data os-entry-stack :reserve 8)
+(data os-scratch :reserve 4096)
+
+;;; Called by START with the stack pointer at entry: the argument count, the
+;;; arguments, zero, the environment, zero.
+(routine os-initialize ((entry w64))
+  :action (seq (store w64 (address os-entry-stack) entry) (return (constant w64 0))))
+
+(routine os-host () :action (return (constant w64 0)))
+
+(routine os-exit ((status w64))
+  :action (seq (system-call 60 status) (return (constant w64 0))))
+
+(routine os-read ((descriptor w64) (buffer w64) (length w64))
+  :action (return (system-call 0 descriptor buffer length)))
+
+(routine os-write ((descriptor w64) (buffer w64) (length w64))
+  :action (return (system-call 1 descriptor buffer length)))
+
+(routine os-open ((path w64) (mode w64))
+  :action
+  (let ((flags (constant w64 524288)))
+    ;; O_CLOEXEC, and the access: O_RDWR, O_WRONLY or O_RDONLY.
+    (if (eq w64 (and w64 mode (constant w64 3)) (constant w64 3))
+        (set flags (or w64 flags (constant w64 2)))
+        (if (ne w64 (and w64 mode (constant w64 2)) (constant w64 0))
+            (set flags (or w64 flags (constant w64 1)))))
+    (if (ne w64 (and w64 mode (constant w64 4)) (constant w64 0))
+        (set flags (or w64 flags (constant w64 64))))
+    (if (ne w64 (and w64 mode (constant w64 8)) (constant w64 0))
+        (set flags (or w64 flags (constant w64 512))))
+    (if (ne w64 (and w64 mode (constant w64 16)) (constant w64 0))
+        (set flags (or w64 flags (constant w64 1024))))
+    (if (ne w64 (and w64 mode (constant w64 32)) (constant w64 0))
+        (set flags (or w64 flags (constant w64 192))))
+    (return (system-call 2 path flags (constant w64 420)))))
+
+(routine os-close ((descriptor w64))
+  :action (return (system-call 3 descriptor)))
+
+;;; WHENCE: 0 from the start, 1 from the current position, 2 from the end.
+(routine os-seek ((descriptor w64) (offset w64) (whence w64))
+  :action (return (system-call 8 descriptor offset whence)))
+
+(routine os-file-status ((path w64) (out w64))
+  :action
+  (let ((status (address os-scratch)))
+    (let ((result (system-call 4 path status)))
+      (if (lt-s w64 result (constant w64 0)) (return result))
+      (let ((format (and w64 (load w32 (add w64 status (constant w64 24))) (constant w64 61440))))
+        (store w64 out (constant w64 3))
+        (if (eq w64 format (constant w64 32768)) (store w64 out (constant w64 1)))
+        (if (eq w64 format (constant w64 16384)) (store w64 out (constant w64 2))))
+      (store w64 (add w64 out (constant w64 8)) (load w64 (add w64 status (constant w64 48))))
+      (store w64 (add w64 out (constant w64 16))
+             (add w64 (mul w64 (load w64 (add w64 status (constant w64 88))) (constant w64 1000000000))
+                  (load w64 (add w64 status (constant w64 96)))))
+      (return (constant w64 0)))))
+
+(routine os-delete-file ((path w64)) :action (return (system-call 87 path)))
+(routine os-rename ((from w64) (to w64)) :action (return (system-call 82 from to)))
+(routine os-make-directory ((path w64)) :action (return (system-call 83 path (constant w64 493))))
+(routine os-remove-directory ((path w64)) :action (return (system-call 84 path)))
+(routine os-change-directory ((path w64)) :action (return (system-call 80 path)))
+
+;;; Returns the length of the path of the current directory, copied to OUT.
+(routine os-current-directory ((out w64) (length w64))
+  :action
+  (let ((result (system-call 79 out length)))
+    (if (lt-s w64 result (constant w64 0)) (return result))
+    (return (sub w64 result (constant w64 1)))))
+
+(routine os-open-directory ((path w64))
+  :action (return (system-call 2 path (constant w64 589824) (constant w64 0))))
+
+;;; Copies the names of the next entries of the directory HANDLE to OUT, each
+;;; ended by a zero octet; returns their length, 0 at the end of the directory.
+(routine os-read-directory ((handle w64) (out w64) (length w64))
+  :action
+  (let ((buffer (address os-scratch))
+        (size (constant w64 4096)))
+    (if (lt-u w64 length size) (set size length))
+    (let ((count (system-call 217 handle buffer size))
+          (offset (constant w64 0))
+          (written (constant w64 0)))
+      (if (le-s w64 count (constant w64 0)) (return count))
+      (loop (if (le-s w64 count offset) (exit))
+            (let ((source (add w64 (add w64 buffer offset) (constant w64 19))))
+              (loop (let ((octet (load w8 source)))
+                      (store w8 (add w64 out written) octet)
+                      (set written (add w64 written (constant w64 1)))
+                      (set source (add w64 source (constant w64 1)))
+                      (if (eq w64 octet (constant w64 0)) (exit)))))
+            (set offset (add w64 offset (load w16 (add w64 (add w64 buffer offset) (constant w64 16))))))
+      (return written))))
+
+(routine os-close-directory ((handle w64)) :action (return (system-call 3 handle)))
+
+;;; KIND: 0 real time, 1 monotonic time; returns nanoseconds.
+(routine os-clock ((kind w64))
+  :action
+  (let ((time (address os-scratch)))
+    (system-call 228 kind time)
+    (return (add w64 (mul w64 (load w64 time) (constant w64 1000000000))
+                 (load w64 (add w64 time (constant w64 8)))))))
+
+(routine os-sleep ((nanoseconds w64))
+  :action
+  (let ((time (address os-scratch)))
+    (store w64 time (div-u w64 nanoseconds (constant w64 1000000000)))
+    (store w64 (add w64 time (constant w64 8)) (rem-u w64 nanoseconds (constant w64 1000000000)))
+    (return (system-call 35 time (constant w64 0)))))
+
+;;; Copies the string SOURCE, ended by a zero octet, to OUT, at most LENGTH
+;;; octets; returns the length of the string.
+(routine copy-c-string ((source w64) (out w64) (length w64))
+  :action
+  (let ((index (constant w64 0)))
+    (loop (let ((octet (load w8 (add w64 source index))))
+            (if (eq w64 octet (constant w64 0)) (exit))
+            (if (lt-u w64 index length) (store w8 (add w64 out index) octet))
+            (set index (add w64 index (constant w64 1)))))
+    (return index)))
+
+(routine os-argument-count ()
+  :action (return (load w64 (load w64 (address os-entry-stack)))))
+
+(routine os-argument ((index w64) (out w64) (length w64))
+  :action
+  (let ((entry (load w64 (address os-entry-stack))))
+    (if (le-u w64 (load w64 entry) index) (return (constant w64 -22)))
+    (return (call copy-c-string
+                  (load w64 (add w64 entry (shl w64 (add w64 index (constant w64 1)) (constant w64 3))))
+                  out length))))
+
+;;; The address of the first entry of the environment.
+(routine environment-base ()
+  :action
+  (let ((entry (load w64 (address os-entry-stack))))
+    (return (add w64 entry (shl w64 (add w64 (load w64 entry) (constant w64 2)) (constant w64 3))))))
+
+(routine os-environment-count ()
+  :action
+  (let ((base (call environment-base))
+        (count (constant w64 0)))
+    (loop (if (eq w64 (load w64 (add w64 base (shl w64 count (constant w64 3)))) (constant w64 0)) (exit))
+          (set count (add w64 count (constant w64 1))))
+    (return count)))
+
+(routine os-environment-entry ((index w64) (out w64) (length w64))
+  :action
+  (let ((base (call environment-base)))
+    (if (le-u w64 (call os-environment-count) index) (return (constant w64 -22)))
+    (return (call copy-c-string (load w64 (add w64 base (shl w64 index (constant w64 3)))) out length))))
+
+;;; Processes
+
+;;; Makes a pipe; stores its descriptors for reading and for writing in the two
+;;; words at OUT.
+(routine os-pipe ((out w64))
+  :action
+  (let ((pair (address os-scratch)))
+    (let ((result (system-call 293 pair (constant w64 524288))))
+      (if (lt-s w64 result (constant w64 0)) (return result))
+      (store w64 out (load w32 pair))
+      (store w64 (add w64 out (constant w64 8)) (load w32 (add w64 pair (constant w64 4))))
+      (return (constant w64 0)))))
+
+;;; Runs the program at PATH with the arguments ARGV and the environment ENVP,
+;;; null-terminated arrays of strings; INPUT, OUTPUT and ERROR are descriptors
+;;; for its standard streams, or -1 to share those of this process. Returns
+;;; the identifier of the process.
+(routine os-spawn ((path w64) (argv w64) (envp w64) (input w64) (output w64) (error w64))
+  :action
+  (let ((pid (system-call 57)))
+    (if (ne w64 pid (constant w64 0)) (return pid))
+    (if (le-s w64 (constant w64 0) input) (system-call 33 input (constant w64 0)))
+    (if (le-s w64 (constant w64 0) output) (system-call 33 output (constant w64 1)))
+    (if (le-s w64 (constant w64 0) error) (system-call 33 error (constant w64 2)))
+    (system-call 59 path argv envp)
+    (system-call 60 (constant w64 127))
+    (return (constant w64 0))))
+
+;;; Waits for the process PID; returns its exit status, or 128 plus the
+;;; number of the signal that ended it.
+(routine os-wait ((pid w64))
+  :action
+  (let ((status (address os-scratch)))
+    (let ((result (system-call 61 pid status (constant w64 0) (constant w64 0))))
+      (if (lt-s w64 result (constant w64 0)) (return result))
+      (let ((word (load w32 status)))
+        (if (eq w64 (and w64 word (constant w64 127)) (constant w64 0))
+            (return (and w64 (shr w64 word (constant w64 8)) (constant w64 255))))
+        (return (add w64 (constant w64 128) (and w64 word (constant w64 127))))))))
+
+;;; Sockets: IPv4. ADDRESS is the address of four octets.
+
+;;; Fills the struct sockaddr_in at OUT for ADDRESS and PORT.
+(routine socket-address ((out w64) (address w64) (port w64))
+  :action
+  (seq (store w64 out (constant w64 0))
+       (store w64 (add w64 out (constant w64 8)) (constant w64 0))
+       (store w16 out (constant w64 2))
+       (store w8 (add w64 out (constant w64 2)) (shr w64 port (constant w64 8)))
+       (store w8 (add w64 out (constant w64 3)) (and w64 port (constant w64 255)))
+       (store w32 (add w64 out (constant w64 4)) (load w32 address))
+       (return (constant w64 0))))
+
+(routine os-socket-connect ((address w64) (port w64))
+  :action
+  (let ((socket (system-call 41 (constant w64 2) (constant w64 524289) (constant w64 0)))
+        (name (address os-scratch)))
+    (if (lt-s w64 socket (constant w64 0)) (return socket))
+    (call socket-address name address port)
+    (let ((result (system-call 42 socket name (constant w64 16))))
+      (if (lt-s w64 result (constant w64 0))
+          (seq (system-call 3 socket) (return result))))
+    (return socket)))
+
+(routine os-socket-listen ((address w64) (port w64) (backlog w64))
+  :action
+  (let ((socket (system-call 41 (constant w64 2) (constant w64 524289) (constant w64 0)))
+        (name (address os-scratch)))
+    (if (lt-s w64 socket (constant w64 0)) (return socket))
+    ;; SO_REUSEADDR at the level SOL_SOCKET, with the value 1.
+    (store w64 (add w64 name (constant w64 16)) (constant w64 1))
+    (system-call 54 socket (constant w64 1) (constant w64 2) (add w64 name (constant w64 16)) (constant w64 4))
+    (call socket-address name address port)
+    (let ((result (system-call 49 socket name (constant w64 16))))
+      (if (lt-s w64 result (constant w64 0)) (seq (system-call 3 socket) (return result))))
+    (let ((result (system-call 50 socket backlog)))
+      (if (lt-s w64 result (constant w64 0)) (seq (system-call 3 socket) (return result))))
+    (return socket)))
+
+(routine os-socket-accept ((socket w64))
+  :action (return (system-call 288 socket (constant w64 0) (constant w64 0) (constant w64 524288))))
+
+(routine os-socket-local-port ((socket w64))
+  :action
+  (let ((name (address os-scratch)))
+    (store w64 (add w64 name (constant w64 16)) (constant w64 16))
+    (let ((result (system-call 51 socket name (add w64 name (constant w64 16)))))
+      (if (lt-s w64 result (constant w64 0)) (return result))
+      (return (or w64 (shl w64 (load w8 (add w64 name (constant w64 2))) (constant w64 8))
+                  (load w8 (add w64 name (constant w64 3))))))))
+
+(routine os-udp-socket ()
+  :action (return (system-call 41 (constant w64 2) (constant w64 524290) (constant w64 0))))
+
+(routine os-send-to ((socket w64) (buffer w64) (length w64) (address w64) (port w64))
+  :action
+  (let ((name (address os-scratch)))
+    (call socket-address name address port)
+    (return (system-call 44 socket buffer length (constant w64 0) name (constant w64 16)))))
+
+(routine os-receive ((socket w64) (buffer w64) (length w64))
+  :action (return (system-call 45 socket buffer length (constant w64 0) (constant w64 0) (constant w64 0))))
+
+;;; Name servers are read by Core from /etc/resolv.conf: ENOSYS.
+(routine os-name-server ((index w64) (out w64) (length w64))
+  :action (return (constant w64 -38)))

@@ -173,12 +173,13 @@ that installs its functions, code objects and primitives, then runs its start."
                  primitives
                  (subseq start-instructions (1+ marker))))))))
 
-(defun build-seeded-vlm (directory &key (name "eigenlisp"))
-  "Build the kernel of the VLM for the host into DIRECTORY with the seed built
-in, and return the pathname of the executable. The kernel reads forms from its
-standard input and evaluates them."
-  (let ((machine (vlm-machine)))
+(defun build-seeded-vlm (directory &key (name "eigenlisp") (os :linux))
+  "Build the kernel of the VLM for x86-64 under the operating system OS into
+DIRECTORY with the seed built in, and return the pathname of the executable.
+The kernel reads forms from its standard input and evaluates them."
+  (let ((machine (vlm-machine :os os)))
     (build-vlm directory
                :name name
+               :os os
                :seed (assemble-seed (asdf:system-relative-pathname "eigl-vlm" "seed/seed.vasm")
                                     machine))))

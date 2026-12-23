@@ -18,7 +18,7 @@
          intern string-equal make-string
          read read-char peek-char unread-char skip-whitespace delimiter-p read-list
          read-token read-string read-character token-buffer buffer buffer-position
-         buffer-end eof-count)
+         buffer-end eof-count input-started)
 
 ;;; Association lists
 
@@ -101,7 +101,10 @@
   return
   (local-ref symbol) (return-single))
 
-;;; The reader. Characters are read as octets from standard input.
+;;; The reader. Characters are read as octets from standard input. A UTF-8
+;;; byte-order mark (EF BB BF) at the start of the input is skipped: it is the
+;;; signature of the encoding, not text, and Windows PowerShell puts one before
+;;; what it pipes to a program.
 
 (function read-char (:arguments (0 0))
   (global-ref unread-char) (push-fixnum -2) (fixnum-eq) (jump-if-not-nil fresh)
@@ -110,6 +113,14 @@
   (global-ref buffer-position) (global-ref buffer-end) (fixnum-lt-s) (jump-if-not-nil take)
   (push-fixnum 0) (global-ref buffer) (push-fixnum 0) (push-fixnum 65536) (read-octets)
   (global-set buffer-end) (push-fixnum 0) (global-set buffer-position)
+  (global-ref input-started) (jump-if-not-nil started)
+  (push-t) (global-set input-started)
+  (global-ref buffer-end) (push-fixnum 3) (fixnum-lt-s) (jump-if-not-nil started)
+  (global-ref buffer) (push-fixnum 0) (raw-ref8) (push-fixnum 239) (fixnum-eq) (jump-if-nil started)
+  (global-ref buffer) (push-fixnum 1) (raw-ref8) (push-fixnum 187) (fixnum-eq) (jump-if-nil started)
+  (global-ref buffer) (push-fixnum 2) (raw-ref8) (push-fixnum 191) (fixnum-eq) (jump-if-nil started)
+  (push-fixnum 3) (global-set buffer-position) (jump fresh)
+  started
   (global-ref buffer-end) (push-fixnum 0) (fixnum-le-s) (jump-if-nil take)
   (push-fixnum -1) (return-single)
   take
@@ -452,7 +463,8 @@
 ;;; image does, whose buffer holds the input of the program that saved it.
 (primitive "%DISCARD-INPUT" 0
   (global-ref buffer-end) (global-set buffer-position)
-  (push-fixnum -2) (global-set unread-char) (push-nil))
+  (push-fixnum -2) (global-set unread-char)
+  (push-nil) (global-set input-started) (push-nil))
 (primitive "%MAKE-FUNCTION" 1 (argument-ref 0) (make-closure 0))
 (primitive "APPLY" 2 (argument-ref 0) (argument-ref 1) (apply-list))
 (primitive "CONS" 2 (argument-ref 0) (argument-ref 1) (cons))
@@ -493,7 +505,7 @@
   (argument-ref 0) (argument-ref 1) (argument-ref 2) (argument-ref 3) (write-octets))
 (primitive "%READ-OCTETS" 4
   (argument-ref 0) (argument-ref 1) (argument-ref 2) (argument-ref 3) (read-octets))
-(primitive "%OPEN-FILE" 3 (argument-ref 0) (argument-ref 1) (argument-ref 2) (open-file))
+(primitive "%OPEN-FILE" 2 (argument-ref 0) (argument-ref 1) (open-file))
 (primitive "%CLOSE-FILE" 1 (argument-ref 0) (close-file))
 (primitive "%HALT" 1 (argument-ref 0) (halt))
 (primitive "%COLLECT-GARBAGE" 0 (collect))
@@ -524,7 +536,7 @@
   (push-fixnum 63) (push-fixnum 1) (push-fixnum 8193) (allocate-object)
   (dup) (push-fixnum 0) (push-fixnum 65536) (object-set) (drop) (global-set token-buffer)
   (push-fixnum 0) (global-set buffer-position) (push-fixnum 0) (global-set buffer-end)
-  (push-fixnum -2) (global-set unread-char)
+  (push-fixnum -2) (global-set unread-char) (push-nil) (global-set input-started)
   (global-ref intern) (literal "QUOTE") (call 1) (global-set quote-symbol)
   (global-ref intern) (literal "IF") (call 1) (global-set if-symbol)
   (global-ref intern) (literal "PROGN") (call 1) (global-set progn-symbol)
