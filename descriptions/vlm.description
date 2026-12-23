@@ -1789,3 +1789,12 @@
   :action (let ((out (pop stack))
                 (index (sar w64 (pop stack) (constant w64 1))))
             (call push-result (call os-name-server index (call octets-address out) (call octets-length out)))))
+
+;;; Pushes the number of octets of the current space of the heap in use: the
+;;; space, 64 MiB, less what remains between the free pointer and its limit.
+(rule heap-in-use ()
+  :image ((opcode #xb3))
+  :action (let ((state (address heap-state)))
+            (push stack (shl w64 (sub w64 (constant w64 67108864)
+                                      (sub w64 (load w64 (add w64 state (constant w64 8))) (load w64 state)))
+                             (constant w64 1)))))
