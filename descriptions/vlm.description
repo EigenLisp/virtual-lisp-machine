@@ -1777,3 +1777,14 @@
 (rule host-system ()
   :image ((opcode #xb1))
   :action (call push-result (call os-host)))
+
+;;; Pops a vector of octets and an index; copies the dotted address of the
+;;; name server of that index, as configured on the host, to the vector, and
+;;; pushes its length, or a negated code of the error when there is no such
+;;; server. The layer of Linux has no name servers: Core reads them from
+;;; /etc/resolv.conf there.
+(rule name-server ()
+  :image ((opcode #xb2))
+  :action (let ((out (pop stack))
+                (index (sar w64 (pop stack) (constant w64 1))))
+            (call push-result (call os-name-server index (call octets-address out) (call octets-length out)))))

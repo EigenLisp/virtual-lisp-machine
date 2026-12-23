@@ -275,3 +275,7 @@
 
 (routine os-receive ((socket w64) (buffer w64) (length w64))
   :action (return (system-call 45 socket buffer length (constant w64 0) (constant w64 0) (constant w64 0))))
+
+;;; Name servers are read by Core from /etc/resolv.conf: ENOSYS.
+(routine os-name-server ((index w64) (out w64) (length w64))
+  :action (return (constant w64 -38)))

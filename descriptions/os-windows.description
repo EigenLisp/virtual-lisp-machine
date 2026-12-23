@@ -613,3 +613,34 @@
                                         (constant w64 0)))))
     (if (lt-s w64 count (constant w64 0)) (return (call socket-error)))
     (return count)))
+
+;;; Name servers
+
+;;; Copies the dotted address of the name server INDEX of the host to OUT, when
+;;; it fits in LENGTH octets, and returns its length; ERROR_NO_MORE_ITEMS when
+;;; there are fewer servers. The servers are the list of IP_ADDR_STRING from
+;;; GetNetworkParams: the list begins 272 octets into FIXED_INFO, each element
+;;; holding the next element at 0 and the address, ended by a zero octet, at 8.
+(routine os-name-server ((index w64) (out w64) (length w64))
+  :action
+  (let ((information (address os-scratch))
+        (count (constant w64 0)))
+    (store w64 (address os-count) (constant w64 4096))
+    (let ((result (zext w64 w32 (host-call "GetNetworkParams" information (address os-count)))))
+      (if (ne w64 result (constant w64 0)) (return (neg w64 result))))
+    (let ((element (add w64 information (constant w64 272))))
+      (loop (if (eq w64 element (constant w64 0)) (return (constant w64 -259)))
+            (let ((address (add w64 element (constant w64 8))))
+              (if (eq w64 (load w8 address) (constant w64 0)) (return (constant w64 -259)))
+              (if (eq w64 count index)
+                  (let ((size (constant w64 0)))
+                    (loop (if (eq w64 (load w8 (add w64 address size)) (constant w64 0)) (exit))
+                          (set size (add w64 size (constant w64 1))))
+                    (if (le-u w64 size length)
+                        (let ((at (constant w64 0)))
+                          (loop (if (eq w64 at size) (exit))
+                                (store w8 (add w64 out at) (load w8 (add w64 address at)))
+                                (set at (add w64 at (constant w64 1))))))
+                    (return size))))
+            (set count (add w64 count (constant w64 1)))
+            (set element (load w64 element))))))

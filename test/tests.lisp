@@ -379,6 +379,11 @@ system of the tests."
          (= (if (windows-p) 1 0) (status '((host-system) (halt)))))
   (check "a spawned shell exits with 5, and the parent waits for it"
          (= 5 (status (spawn-program))))
+  (check "the name server of the host is read on Windows, and is absent on Linux"
+         (let ((status (status '((push-fixnum 0) (literal-octets buffer 32) (name-server) (halt)
+                                  buffer (:octets "                               " 0)))))
+           ;; A dotted address has at most 15 octets; -38, ENOSYS, exits with 218.
+           (if (windows-p) (< 6 status 16) (= status 218))))
   (check "a pipe is made"
          (= 0 (status '((literal-octets pair 16) (make-pipe) (halt)
                         pair (:octets "xxxxxxxxxxxxxxxx")))))
