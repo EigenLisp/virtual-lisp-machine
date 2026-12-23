@@ -18,7 +18,7 @@ permissions:
 
 env:
   # The revision of the Metamachine used: its open pull request, until merged.
-  METAMACHINE_REF: system-call-block
+  METAMACHINE_REF: main
 
 jobs:
   sbcl:
