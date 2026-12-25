@@ -128,6 +128,40 @@ on the drive Z:, which is the root of the file system."
                          (local-ref 1) (halt))))))
 (register-test 'test-collection)
 
+(defun forwarding-program (&rest body)
+  "A program that makes instance A, global 1, of two slots with 5 in its slot
+0, and instance B, global 2, of three slots with 7 in its slot 0; makes A
+forward to B; then runs BODY."
+  (append '((push-fixnum 127) (push-fixnum 2) (push-fixnum 2) (allocate-object) (global-set 1)
+            (global-ref 1) (push-fixnum 0) (push-fixnum 5) (object-set) (drop)
+            (push-fixnum 127) (push-fixnum 3) (push-fixnum 3) (allocate-object) (global-set 2)
+            (global-ref 2) (push-fixnum 0) (push-fixnum 7) (object-set) (drop)
+            (global-ref 1) (global-ref 2) (forward-object) (drop))
+          body))
+
+(defun test-forwarding ()
+  "Forwarding objects: an instance forwards to its replacement, and a
+collection replaces references to it."
+  (check "a slot of a forwarding instance is read from its replacement"
+         (= 7 (status (forwarding-program '(global-ref 1) '(push-fixnum 0) '(object-ref) '(halt)))))
+  (check "a slot of a forwarding instance is written to its replacement"
+         (= 9 (status (forwarding-program '(global-ref 1) '(push-fixnum 2) '(push-fixnum 9) '(object-set) '(drop)
+                                          '(global-ref 2) '(push-fixnum 2) '(object-ref) '(halt)))))
+  (check "the widetag and size of a forwarding instance are those of its replacement"
+         (= 121 (status (forwarding-program '(global-ref 1) '(widetag-of)
+                                            '(global-ref 1) '(object-size) '(fixnum-add) '(fixnum-sub) '(halt)))))
+  (check "after a collection, the forwarding instance is its replacement"
+         (= 42 (status (forwarding-program '(collect) '(drop)
+                                           '(global-ref 1) '(global-ref 2) '(eq) '(jump-if-nil wrong)
+                                           '(global-ref 1) '(push-fixnum 0) '(object-ref) '(push-fixnum 35) '(fixnum-add)
+                                           '(halt) 'wrong '(push-fixnum 1) '(halt)))))
+  (check "forwarding a forwarding instance changes its replacement"
+         (= 11 (status (forwarding-program '(push-fixnum 127) '(push-fixnum 1) '(push-fixnum 1) '(allocate-object)
+                                           '(dup) '(push-fixnum 0) '(push-fixnum 11) '(object-set) '(drop)
+                                           '(global-ref 1) '(swap) '(forward-object)
+                                           '(push-fixnum 0) '(object-ref) '(halt))))))
+(register-test 'test-forwarding)
+
 (defun test-dynamic-environment ()
   "Special binding, catch and throw, and cleanups."
   (check "a bound symbol has its value, and NIL after unbinding"
@@ -395,6 +429,10 @@ system of the tests."
                                   buffer (:octets "                               " 0)))))
            ;; A dotted address has at most 15 octets; -38, ENOSYS, exits with 218.
            (if (windows-p) (< 6 status 16) (= status 218))))
+  (check "the time zone is the structure of Windows, and fails on Linux"
+         (= (if (windows-p) 172 218)
+            (status `((literal-octets buffer 172) (time-zone) (halt)
+                      buffer (:octets ,(make-string 172 :initial-element #\space))))))
   (check "32 octets of entropy are read from the system"
          (= 32 (status '((literal-octets buffer 32) (entropy) (halt)
                          buffer (:octets "                                ")))))
