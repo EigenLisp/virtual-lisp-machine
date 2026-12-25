@@ -653,3 +653,13 @@
   (let ((status (zext w64 w32 (host-call "BCryptGenRandom" (constant w64 0) buffer length (constant w64 2)))))
     (if (ne w64 status (constant w64 0)) (return (neg w64 status)))
     (return length)))
+
+;;; Copies the structure TIME_ZONE_INFORMATION, of 172 octets, that
+;;; GetTimeZoneInformation fills, to OUT; returns 172, or the negated code of
+;;; the error (ERROR_INSUFFICIENT_BUFFER, 122, when LENGTH is too small).
+(routine os-time-zone ((out w64) (length w64))
+  :action
+  (seq (if (lt-u w64 length (constant w64 172)) (return (constant w64 -122)))
+       (if (eq w64 (zext w64 w32 (host-call "GetTimeZoneInformation" out)) (constant w64 4294967295))
+           (return (call host-error)))
+       (return (constant w64 172))))

@@ -19,7 +19,10 @@
 ;;;; #x4F, function #x5F, double-float #x6F, instance #x7F. Core makes bignums
 ;;;; with the widetag #x8F, ratios with #x9F, complex numbers with #xAF, simple
 ;;;; bit vectors with #xBF and array headers with #xCF; the VLM has no
-;;;; instructions for them.
+;;;; instructions for them. A forwarding object, #xDF, is an instance made to
+;;;; forward to another by FORWARD-OBJECT: its header keeps the number of words
+;;;; of the instance and declares one boxed slot, which holds the replacement
+;;;; (design-specification, VLM draft 0, section 3.5).
 ;;;;
 ;;;; Frames on the object stack (it grows toward lower addresses). After a
 ;;;; call of N arguments, FRAME points at: +0 the argument count, +8 the return
@@ -322,6 +325,10 @@
                    (return (add w64 new (constant w64 3))))))
         (if (ne w64 (and w64 first (constant w64 15)) (constant w64 15))
             (return first))
+        ;; A forwarding object is not copied: its replacement is.
+        (if (and w64 (eq w64 tag (constant w64 7))
+                 (eq w64 (and w64 first (constant w64 255)) (constant w64 223)))
+            (return (call forward (load w64 (add w64 base (constant w64 8))))))
         (let ((new (load w64 state))
               (size (call object-size first))
               (index (constant w64 0)))
@@ -913,6 +920,16 @@
   :image ((opcode #x49))
   :action (push stack (shl w64 (and w64 (pop stack) (constant w64 15)) (constant w64 1))))
 
+;;; The address of the object OBJECT, untagged; an instance that forwards is
+;;; followed to its replacement, which never forwards itself.
+(routine object-base ((object w64))
+  :action
+  (let ((base (and w64 object (not w64 (constant w64 15)))))
+    (if (eq w64 (and w64 object (constant w64 15)) (constant w64 7))
+        (if (eq w64 (and w64 (load w64 base) (constant w64 255)) (constant w64 223))
+            (return (and w64 (load w64 (add w64 base (constant w64 8))) (not w64 (constant w64 15))))))
+    (return base)))
+
 ;;; Pushes the widetag of an object with a header, or -1 for other objects.
 (rule widetag-of ()
   :image ((opcode #x4a))
@@ -920,7 +937,7 @@
             (if (and w64 (eq w64 (and w64 object (constant w64 1)) (constant w64 1))
                      (and w64 (ne w64 (and w64 object (constant w64 15)) (constant w64 3))
                           (ne w64 (and w64 object (constant w64 15)) (constant w64 11))))
-                (push stack (shl w64 (and w64 (load w64 (and w64 object (not w64 (constant w64 15))))
+                (push stack (shl w64 (and w64 (load w64 (call object-base object))
                                           (constant w64 255))
                                  (constant w64 1)))
                 (push stack (constant w64 -2)))))
@@ -953,7 +970,7 @@
   :image ((opcode #x4c))
   :action (let ((index (sar w64 (pop stack) (constant w64 1)))
                 (object (pop stack)))
-            (push stack (load w64 (add w64 (and w64 object (not w64 (constant w64 15)))
+            (push stack (load w64 (add w64 (call object-base object)
                                        (shl w64 (add w64 index (constant w64 1)) (constant w64 3)))))))
 
 ;;; Pops a value, an index and an object; stores the value in the boxed slot.
@@ -962,7 +979,7 @@
   :action (let ((value (pop stack))
                 (index (sar w64 (pop stack) (constant w64 1)))
                 (object (pop stack)))
-            (store w64 (add w64 (and w64 object (not w64 (constant w64 15)))
+            (store w64 (add w64 (call object-base object)
                             (shl w64 (add w64 index (constant w64 1)) (constant w64 3)))
                    value)
             (push stack value)))
@@ -970,7 +987,7 @@
 ;;; Pushes the number of boxed slots and of words after the header.
 (rule object-size ()
   :image ((opcode #x4e))
-  :action (let ((header (load w64 (and w64 (pop stack) (not w64 (constant w64 15))))))
+  :action (let ((header (load w64 (call object-base (pop stack)))))
             (push stack (shl w64 (and w64 (shr w64 header (constant w64 8)) (constant w64 16777215))
                              (constant w64 1)))
             (push stack (shl w64 (shr w64 header (constant w64 32)) (constant w64 1)))))
@@ -1820,3 +1837,26 @@
   :image ((opcode #xb5))
   :action (let ((out (pop stack)))
             (call push-result (call os-entropy (call octets-address out) (call octets-length out)))))
+
+;;; Pops an instance NEW and an instance OLD, and makes OLD a forwarding object
+;;; to NEW: its header keeps its number of words and declares one boxed slot,
+;;; which holds NEW. When OLD already forwards, its replacement is changed.
+;;; Pushes OLD. NEW must not forward (design-specification, VLM draft 0, 3.5).
+(rule forward-object ()
+  :image ((opcode #xb6))
+  :action (let ((new (pop stack))
+                (old (pop stack)))
+            (let ((base (and w64 old (not w64 (constant w64 15)))))
+              (store w64 base (or w64 (shl w64 (shr w64 (load w64 base) (constant w64 32)) (constant w64 32))
+                                  (constant w64 479)))
+              (store w64 (add w64 base (constant w64 8)) new)
+              (push stack old))))
+
+;;; Pops a vector of octets and copies to it the information of the host on
+;;; its local time zone; pushes its length, or a negated code of the error. On
+;;; Windows it is the structure TIME_ZONE_INFORMATION, of 172 octets. The layer
+;;; of Linux has none: Core reads the variable TZ and /etc/localtime there.
+(rule time-zone ()
+  :image ((opcode #xb7))
+  :action (let ((out (pop stack)))
+            (call push-result (call os-time-zone (call octets-address out) (call octets-length out)))))

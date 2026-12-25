@@ -285,3 +285,8 @@
 ;;; initialized); returns LENGTH, or a negated code of the error.
 (routine os-entropy ((buffer w64) (length w64))
   :action (return (system-call 318 buffer length (constant w64 0))))
+
+;;; Linux gives no time zone: the C libraries read TZ and /etc/localtime, as
+;;; Core does.
+(routine os-time-zone ((out w64) (length w64))
+  :action (return (constant w64 -38)))
