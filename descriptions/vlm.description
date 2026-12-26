@@ -18,11 +18,12 @@
 ;;;; #x0F, simple-vector #x1F, string #x2F (UTF-32), octet-vector #x3F, code
 ;;;; #x4F, function #x5F, double-float #x6F, instance #x7F. Core makes bignums
 ;;;; with the widetag #x8F, ratios with #x9F, complex numbers with #xAF, simple
-;;;; bit vectors with #xBF and array headers with #xCF; the VLM has no
-;;;; instructions for them. A forwarding object, #xDF, is an instance made to
-;;;; forward to another by FORWARD-OBJECT: its header keeps the number of words
-;;;; of the instance and declares one boxed slot, which holds the replacement
-;;;; (design-specification, VLM draft 0, section 3.5).
+;;;; bit vectors with #xBF, simple vectors of element type NIL with #xEF
+;;;; (design-specification, plan decision 2.13) and array headers with #xCF;
+;;;; the VLM has no instructions for them. A forwarding object, #xDF, is an
+;;;; instance made to forward to another by FORWARD-OBJECT: its header keeps the
+;;;; number of words of the instance and declares one boxed slot, which holds
+;;;; the replacement (design-specification, VLM draft 0, section 3.5).
 ;;;;
 ;;;; Frames on the object stack (it grows toward lower addresses). After a
 ;;;; call of N arguments, FRAME points at: +0 the argument count, +8 the return
