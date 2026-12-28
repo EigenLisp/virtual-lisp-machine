@@ -522,6 +522,8 @@
 (primitive "%DOUBLE-HIGH-BITS" 1 (argument-ref 0) (double-bits) (drop))
 (primitive "%DOUBLE-LOW-BITS" 1 (argument-ref 0) (double-bits) (swap) (drop))
 (primitive "%DOUBLE-FROM-BITS" 2 (argument-ref 0) (argument-ref 1) (double-from-bits))
+(primitive "%FLOAT-TRAP-MASK" 0 (float-trap-mask))
+(primitive "%SET-FLOAT-TRAP-MASK" 1 (argument-ref 0) (set-float-trap-mask) (argument-ref 0))
 
 ;;; Start: the symbol table, the buffers, the symbols of the special forms,
 ;;; the primitives; then read and evaluate forms until the end of input.

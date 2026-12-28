@@ -273,6 +273,41 @@ the result of the instruction."
          (= 70 (status '((push-fixnum 1) (push-fixnum 2) (double-fadd) (halt))))))
 (register-test 'test-doubles)
 
+(defun float-trap-code (instructions)
+  "The exit status of a program that installs a trap handler, which exits
+with the trap code, then runs INSTRUCTIONS, which leave the result of the
+operation tested on the stack, and exits with 7 when no trap was taken."
+  (status (append '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil handler)
+                    (push-function) (global-set 0))
+                  instructions
+                  '((drop) (push-fixnum 7) (halt)
+                    handler
+                    (argument-ref 0) (halt)))))
+
+(defun test-float-traps ()
+  "Floating-point exceptions trap with codes 15 to 18 unless masked (plan
+decision 2.20); subnormal results and exact zeros do not trap."
+  (flet ((double (high) `((push-fixnum ,high) (push-fixnum 0) (double-from-bits))))
+    (check "a product that overflows traps with code 15"
+           (= 15 (float-trap-code (append (double #x7FE00000) (double #x7FE00000) '((double-fmul))))))
+    (check "a product that rounds to zero traps with code 16"
+           (= 16 (float-trap-code (append (double #x00100000) (double #x00100000) '((double-fmul))))))
+    (check "a quotient of one by zero traps with code 17"
+           (= 17 (float-trap-code (append (double #x3FF00000) (double 0) '((double-fdiv))))))
+    (check "a quotient of zero by zero traps with code 18"
+           (= 18 (float-trap-code (append (double 0) (double 0) '((double-fdiv))))))
+    (check "the square root of minus one traps with code 18"
+           (= 18 (float-trap-code (append (double #x-40100000) '((double-sqrt))))))
+    (check "a subnormal quotient does not trap"
+           (= 7 (float-trap-code (append (double #x00100000) (double #x40000000) '((double-fdiv))))))
+    (check "a difference of equal operands does not trap"
+           (= 7 (float-trap-code (append (double #x00100000) (double #x00100000) '((double-fsub))))))
+    (check "a masked overflow returns an infinity, and the mask reads back"
+           (= 15 (status (append '((push-fixnum 15) (set-float-trap-mask))
+                                 (double #x7FE00000) (double #x7FE00000)
+                                 '((double-fmul) (drop) (float-trap-mask) (halt))))))))
+(register-test 'test-float-traps)
+
 (defun test-literals-and-dynamic-calls ()
   "Literal octets and strings, calls with a computed count, and APPLY-LIST."
   (check "a literal octet vector is written out"
