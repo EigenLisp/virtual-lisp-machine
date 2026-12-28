@@ -71,6 +71,10 @@
 (data image-header :reserve 64)
 (data image-path :reserve 4096)
 (data pointer-arrays :reserve 49152)
+;;; The trap enables of floating-point exceptions, a fixnum: a set bit masks an
+;;; exception (1 overflow, 2 underflow, 4 division by zero, 8 invalid
+;;; operation). It is zero when the VLM starts, so that every trap is enabled.
+(data float-trap-mask :reserve 8)
 
 ;;; HEAP-STATE: +0 allocation pointer, +8 allocation limit, +16 base of the
 ;;; current space, +24 base of the other space, +32 scan pointer of the
@@ -102,6 +106,8 @@
            (store w64 pointer (add w64 (address nil-object) (constant w64 9)))
            (set pointer (add w64 pointer (constant w64 8)))))
    (store w64 (address values-area) (constant w64 1))
+   ;; Every floating-point trap is enabled.
+   (store w64 (address float-trap-mask) (constant w64 0))
    ;; The object stack, and the initial function made from the program read
    ;; from standard input.
    (set stack (add w64 (address object-stack) (constant w64 268435456)))
@@ -1296,11 +1302,62 @@
     (store w64 (add w64 base (constant w64 8)) bits)
     (return (add w64 base (constant w64 9)))))
 
-(affix double-operation (fadd fsub fmul fdiv))
+;;; Whether the double float of BITS is finite, a NaN, or a zero of either sign.
+(routine double-finite-p ((bits w64))
+  :action
+  (return (ne w64 (and w64 bits (constant w64 9218868437227405312)) (constant w64 9218868437227405312))))
+
+(routine double-nan-p ((bits w64))
+  :action
+  (seq (if (ne w64 (call double-finite-p bits) (constant w64 0)) (return (constant w64 0)))
+       (return (ne w64 (and w64 bits (constant w64 4503599627370495)) (constant w64 0)))))
+
+(routine double-zero-p ((bits w64))
+  :action
+  (return (eq w64 (and w64 bits (constant w64 9223372036854775807)) (constant w64 0))))
+
+;;; The trap code of the floating-point exception that the result R of an
+;;; operation on the operands A and B shows, all bits of double floats, or 0
+;;; when it shows none or its trap is masked: 15 overflow, 16 underflow, 17
+;;; division by zero, 18 invalid operation. MULTIPLICATIVE is 1 for a product
+;;; or a quotient, whose zero result from finite operands not zero is an
+;;; underflow; a zero sum or difference is exact.
+(routine double-exception ((a w64) (b w64) (r w64) (multiplicative w64))
+  :action
+  (let ((code (constant w64 0)))
+    (if (eq w64 (call double-finite-p r) (constant w64 0))
+        (if (eq w64 (call double-nan-p r) (constant w64 0))
+            (if (ne w64 (call double-finite-p a) (constant w64 0))
+                (if (ne w64 (call double-finite-p b) (constant w64 0))
+                    (if (ne w64 (call double-zero-p b) (constant w64 0))
+                        (set code (constant w64 17))
+                        (set code (constant w64 15)))))
+            (if (eq w64 (call double-nan-p a) (constant w64 0))
+                (if (eq w64 (call double-nan-p b) (constant w64 0))
+                    (set code (constant w64 18))))))
+    (if (ne w64 multiplicative (constant w64 0))
+        (if (ne w64 (call double-zero-p r) (constant w64 0))
+            (if (eq w64 (call double-zero-p a) (constant w64 0))
+                (if (eq w64 (call double-zero-p b) (constant w64 0))
+                    (if (ne w64 (call double-finite-p a) (constant w64 0))
+                        (if (ne w64 (call double-finite-p b) (constant w64 0))
+                            (set code (constant w64 16))))))))
+    (if (eq w64 code (constant w64 0)) (return (constant w64 0)))
+    (if (ne w64 (and w64 (sar w64 (load w64 (address float-trap-mask)) (constant w64 1))
+                     (shl w64 (constant w64 1) (sub w64 code (constant w64 15))))
+            (constant w64 0))
+        (return (constant w64 0)))
+    (return code)))
+
+;;; Sums and differences, opcodes #x80 and #x81, and products and quotients,
+;;; #x82 and #x83, trap on the floating-point exceptions whose traps are
+;;; enabled, with the first operand as the object of the trap.
+(affix double-additive (fadd fsub))
+(affix double-multiplicative (fmul fdiv))
 
 (rule (double ?op) ()
-  :for ((?op double-operation))
-  :image ((opcode (+ #x80 (position ?op double-operation))))
+  :for ((?op double-additive))
+  :image ((opcode (+ #x80 (position ?op double-additive))))
   :action (seq (if (eq w64 (call double-p (peek stack 0)) (constant w64 0))
                    (seq (call trap (constant w64 12) (peek stack 0) (constant w64 1)) (dispatch)))
                (if (eq w64 (call double-p (peek stack 1)) (constant w64 0))
@@ -1309,10 +1366,34 @@
                      (b (pop stack))
                      (a (pop stack)))
                  (store w64 base (constant w64 4294967407))
-                 (store w64 (add w64 base (constant w64 8))
-                        (?op w64 (load w64 (sub w64 a (constant w64 1)))
-                             (load w64 (sub w64 b (constant w64 1)))))
-                 (push stack (add w64 base (constant w64 9))))))
+                 (let ((r (?op w64 (load w64 (sub w64 a (constant w64 1)))
+                               (load w64 (sub w64 b (constant w64 1))))))
+                   (let ((code (call double-exception (load w64 (sub w64 a (constant w64 1)))
+                                     (load w64 (sub w64 b (constant w64 1))) r (constant w64 0))))
+                     (if (ne w64 code (constant w64 0))
+                         (seq (call trap code a (constant w64 1)) (dispatch)))
+                     (store w64 (add w64 base (constant w64 8)) r)
+                     (push stack (add w64 base (constant w64 9))))))))
+
+(rule (double ?op) ()
+  :for ((?op double-multiplicative))
+  :image ((opcode (+ #x82 (position ?op double-multiplicative))))
+  :action (seq (if (eq w64 (call double-p (peek stack 0)) (constant w64 0))
+                   (seq (call trap (constant w64 12) (peek stack 0) (constant w64 1)) (dispatch)))
+               (if (eq w64 (call double-p (peek stack 1)) (constant w64 0))
+                   (seq (call trap (constant w64 12) (peek stack 1) (constant w64 1)) (dispatch)))
+               (let ((base (call allocate (constant w64 16)))
+                     (b (pop stack))
+                     (a (pop stack)))
+                 (store w64 base (constant w64 4294967407))
+                 (let ((r (?op w64 (load w64 (sub w64 a (constant w64 1)))
+                               (load w64 (sub w64 b (constant w64 1))))))
+                   (let ((code (call double-exception (load w64 (sub w64 a (constant w64 1)))
+                                     (load w64 (sub w64 b (constant w64 1))) r (constant w64 1))))
+                     (if (ne w64 code (constant w64 0))
+                         (seq (call trap code a (constant w64 1)) (dispatch)))
+                     (store w64 (add w64 base (constant w64 8)) r)
+                     (push stack (add w64 base (constant w64 9))))))))
 
 (rule double-sqrt ()
   :image ((opcode #x84))
@@ -1321,9 +1402,26 @@
                (let ((base (call allocate (constant w64 16)))
                      (a (pop stack)))
                  (store w64 base (constant w64 4294967407))
-                 (store w64 (add w64 base (constant w64 8))
-                        (fsqrt w64 (load w64 (sub w64 a (constant w64 1)))))
-                 (push stack (add w64 base (constant w64 9))))))
+                 (let ((r (fsqrt w64 (load w64 (sub w64 a (constant w64 1))))))
+                   (let ((code (call double-exception (load w64 (sub w64 a (constant w64 1)))
+                                     (load w64 (sub w64 a (constant w64 1))) r (constant w64 0))))
+                     (if (ne w64 code (constant w64 0))
+                         (seq (call trap code a (constant w64 1)) (dispatch)))
+                     (store w64 (add w64 base (constant w64 8)) r)
+                     (push stack (add w64 base (constant w64 9))))))))
+
+;;; Pushes the trap enables of floating-point exceptions, a fixnum.
+(rule float-trap-mask ()
+  :image ((opcode #x8c))
+  :action (push stack (load w64 (address float-trap-mask))))
+
+;;; Pops a fixnum and makes it the trap enables of floating-point exceptions;
+;;; traps with code 1 when it is not a fixnum.
+(rule set-float-trap-mask ()
+  :image ((opcode #x8d))
+  :action (seq (if (ne w64 (and w64 (peek stack 0) (constant w64 1)) (constant w64 0))
+                   (seq (call trap (constant w64 1) (peek stack 0) (constant w64 1)) (dispatch)))
+               (store w64 (address float-trap-mask) (pop stack))))
 
 (affix double-comparison (flt fle feq))
 
