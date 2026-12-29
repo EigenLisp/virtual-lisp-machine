@@ -27,11 +27,12 @@
 ;;;; pointer, #xFF, declares no boxed slot and one word, its referent, which the
 ;;;; collector does not scan but updates after copying (VLM draft 0, 3.6).
 ;;;;
-;;;; A code object has three boxed slots: its constants, its length in octets as
-;;;; a fixnum, and the address of its native code in the code space, or 0 when
-;;;; it has none; its instructions follow (plan decision 2.22). The address is
-;;;; aligned to 16 octets, so it reads as a fixnum. An image does not keep
-;;;; native code: the loader sets the third slot of every code object to 0.
+;;;; A code object has five boxed slots: its constants, its length in octets as
+;;;; a fixnum, the address of its native code in the code space, or 0 when it
+;;;; has none, and the octet vector of its native code and the simple vector of
+;;;; its relocations, or NIL; its instructions follow (plan decision 2.22). The
+;;;; address is aligned to 16 octets, so it reads as a fixnum. An image keeps
+;;;; the native code in the last two slots, and the loader installs it again.
 ;;;;
 ;;;; Frames on the object stack (it grows toward lower addresses). After a
 ;;;; call of N arguments, FRAME points at: +0 the argument count, +8 the return
@@ -201,15 +202,17 @@
 (routine make-code-from ((length w64) (source w64))
   :action
   (let ((words (shr w64 (add w64 length (constant w64 7)) (constant w64 3))))
-    (let ((base (call allocate (shl w64 (add w64 words (constant w64 4)) (constant w64 3)))))
-      (store w64 base (or w64 (shl w64 (add w64 words (constant w64 3)) (constant w64 32))
-                           (constant w64 847)))
+    (let ((base (call allocate (shl w64 (add w64 words (constant w64 6)) (constant w64 3)))))
+      (store w64 base (or w64 (shl w64 (add w64 words (constant w64 5)) (constant w64 32))
+                           (constant w64 1359)))
       (store w64 (add w64 base (constant w64 8))
              (add w64 (address nil-object) (constant w64 9)))
       (store w64 (add w64 base (constant w64 16)) (shl w64 length (constant w64 1)))
+      (store w64 (add w64 base (constant w64 32)) (add w64 (address nil-object) (constant w64 9)))
+      (store w64 (add w64 base (constant w64 40)) (add w64 (address nil-object) (constant w64 9)))
       (let ((index (constant w64 0)))
         (loop (if (eq w64 index length) (exit))
-              (store w8 (add w64 (add w64 base (constant w64 32)) index)
+              (store w8 (add w64 (add w64 base (constant w64 48)) index)
                      (load w8 (add w64 source index)))
               (set index (add w64 index (constant w64 1)))))
       (return (add w64 base (constant w64 9))))))
@@ -387,7 +390,7 @@
 ;;; The address of the first octet of the code of the tagged function FN.
 (routine code-bytes ((fn w64))
   :action
-  (return (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 23))))
+  (return (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 39))))
 
 ;;; Forwards every word in the range [START, END).
 (routine forward-range ((start w64) (end w64))
@@ -1345,16 +1348,18 @@
   :action (let ((length (sar w64 (load w64 (sub w64 (peek stack 1) (constant w64 1)))
                              (constant w64 1))))
             (let ((words (shr w64 (add w64 length (constant w64 7)) (constant w64 3))))
-              (let ((base (call allocate (shl w64 (add w64 words (constant w64 4)) (constant w64 3))))
+              (let ((base (call allocate (shl w64 (add w64 words (constant w64 6)) (constant w64 3))))
                     (constants (pop stack))
                     (octets (pop stack))
                     (index (constant w64 0)))
-                (store w64 base (or w64 (shl w64 (add w64 words (constant w64 3)) (constant w64 32))
-                                    (constant w64 847)))
+                (store w64 base (or w64 (shl w64 (add w64 words (constant w64 5)) (constant w64 32))
+                                    (constant w64 1359)))
                 (store w64 (add w64 base (constant w64 8)) constants)
                 (store w64 (add w64 base (constant w64 16)) (shl w64 length (constant w64 1)))
+                (store w64 (add w64 base (constant w64 32)) (add w64 (address nil-object) (constant w64 9)))
+                (store w64 (add w64 base (constant w64 40)) (add w64 (address nil-object) (constant w64 9)))
                 (loop (if (eq w64 index length) (exit))
-                      (store w8 (add w64 (add w64 base (constant w64 32)) index)
+                      (store w8 (add w64 (add w64 base (constant w64 48)) index)
                              (load w8 (add w64 (add w64 octets (constant w64 7)) index)))
                       (set index (add w64 index (constant w64 1))))
                 (push stack (add w64 base (constant w64 9)))))))
@@ -1413,50 +1418,86 @@
   :action
   (let ((relocations (pop stack))
         (octets (pop stack))
-        (code (pop stack))
-        (nil-value (add w64 (address nil-object) (constant w64 9))))
-    (let ((length (sar w64 (load w64 (sub w64 octets (constant w64 1))) (constant w64 1))))
-      (let ((entry (call code-space-allocate (and w64 (add w64 length (constant w64 15))
-                                                       (not w64 (constant w64 15)))))
-            (failed (constant w64 1)))
-        (if (ne w64 entry (constant w64 0))
-            (let ((start (load w64 (add w64 entry (constant w64 8))))
-                  (index (constant w64 0)))
-              (if (eq w64 (call code-space-protect start length (constant w64 0)) (constant w64 0))
-                  (seq
-                   (set failed (constant w64 0))
-                   (loop (if (eq w64 index length) (exit))
-                         (store w8 (add w64 start index) (load w8 (add w64 (add w64 octets (constant w64 7)) index)))
-                         (set index (add w64 index (constant w64 1))))
-                   (if (ne w64 relocations nil-value)
-                       ;; A simple vector holds its length, a fixnum, in its first
-                       ;; slot, and its elements after it.
-                       (let ((count (sar w64 (load w64 (sub w64 relocations (constant w64 1))) (constant w64 1)))
-                             (slot (add w64 relocations (constant w64 7))))
-                         (set index (constant w64 0))
-                         (loop (if (le-u w64 count index) (exit))
-                               (let ((kind (sar w64 (load w64 slot) (constant w64 1)))
-                                     (field (add w64 start (sar w64 (load w64 (add w64 slot (constant w64 8))) (constant w64 1))))
-                                     (value (load w64 (add w64 (address linkage)
-                                                           (shl w64 (sar w64 (load w64 (add w64 slot (constant w64 16))) (constant w64 1))
-                                                                (constant w64 3)))))
-                                     (end (add w64 start (sar w64 (load w64 (add w64 slot (constant w64 24))) (constant w64 1)))))
-                                 (if (eq w64 kind (constant w64 0))
-                                     (store w64 field value)
-                                     (let ((displacement (sub w64 value end)))
-                                       (if (lt-u w64 (add w64 displacement (constant w64 2147483648)) (constant w64 4294967296))
-                                           (store w32 field displacement)
-                                           (set failed (constant w64 1))))))
-                               (set slot (add w64 slot (constant w64 32)))
-                               (set index (add w64 index (constant w64 4))))))
-                   (if (ne w64 (call code-space-protect start length (constant w64 1)) (constant w64 0))
-                       (set failed (constant w64 1)))
-                   (if (eq w64 failed (constant w64 0))
-                       (seq (store w64 entry code)
-                            (store w64 (add w64 code (constant w64 15)) start)))))))
-        (if (eq w64 failed (constant w64 0))
-            (push stack code)
-            (push stack nil-value))))))
+        (code (pop stack)))
+    (if (eq w64 (call install-native code octets relocations) (constant w64 0))
+        (seq (store w64 (add w64 code (constant w64 23)) octets)
+             (store w64 (add w64 code (constant w64 31)) relocations)
+             (push stack code))
+        (push stack (add w64 (address nil-object) (constant w64 9))))))
+
+;;; Installs OCTETS, native code, for CODE, a code object, with RELOCATIONS, a
+;;; simple vector or NIL, as INSTALL-CODE describes, and records its address in
+;;; the third slot of CODE. Returns 0, or 1 when the code cannot be installed.
+;;; It allocates nothing, so that no collection moves its arguments.
+(routine install-native ((code w64) (octets w64) (relocations w64))
+  :action
+  (let ((length (sar w64 (load w64 (sub w64 octets (constant w64 1))) (constant w64 1))))
+    (let ((entry (call code-space-allocate (and w64 (add w64 length (constant w64 15))
+                                                     (not w64 (constant w64 15)))))
+          (failed (constant w64 1)))
+      (if (ne w64 entry (constant w64 0))
+          (let ((start (load w64 (add w64 entry (constant w64 8))))
+                (index (constant w64 0)))
+            (if (eq w64 (call code-space-protect start length (constant w64 0)) (constant w64 0))
+                (seq
+                 (set failed (constant w64 0))
+                 (call copy-memory (add w64 octets (constant w64 7)) start length)
+                 (if (ne w64 relocations (add w64 (address nil-object) (constant w64 9)))
+                     ;; A simple vector holds its length, a fixnum, in its first
+                     ;; slot, and its elements after it.
+                     (let ((count (sar w64 (load w64 (sub w64 relocations (constant w64 1))) (constant w64 1)))
+                           (slot (add w64 relocations (constant w64 7))))
+                       (loop (if (le-u w64 count index) (exit))
+                             (let ((kind (sar w64 (load w64 slot) (constant w64 1)))
+                                   (field (add w64 start (sar w64 (load w64 (add w64 slot (constant w64 8))) (constant w64 1))))
+                                   (value (load w64 (add w64 (address linkage)
+                                                         (shl w64 (sar w64 (load w64 (add w64 slot (constant w64 16))) (constant w64 1))
+                                                              (constant w64 3)))))
+                                   (end (add w64 start (sar w64 (load w64 (add w64 slot (constant w64 24))) (constant w64 1)))))
+                               (if (eq w64 kind (constant w64 0))
+                                   (store w64 field value)
+                                   (let ((displacement (sub w64 value end)))
+                                     (if (lt-u w64 (add w64 displacement (constant w64 2147483648)) (constant w64 4294967296))
+                                         (store w32 field displacement)
+                                         (set failed (constant w64 1))))))
+                             (set slot (add w64 slot (constant w64 32)))
+                             (set index (add w64 index (constant w64 4))))))
+                 (if (ne w64 (call code-space-protect start length (constant w64 1)) (constant w64 0))
+                     (set failed (constant w64 1)))
+                 (if (eq w64 failed (constant w64 0))
+                     (seq (store w64 entry code)
+                          (store w64 (add w64 code (constant w64 15)) start)))))))
+      (return failed))))
+
+;;; Copies LENGTH octets from SOURCE to DESTINATION, which do not overlap.
+(routine copy-memory ((source w64) (destination w64) (length w64))
+  :action
+  (let ((index (constant w64 0)))
+    ;; Words first, then the octets that remain.
+    (loop (if (lt-u w64 length (add w64 index (constant w64 8))) (exit))
+          (store w64 (add w64 destination index) (load w64 (add w64 source index)))
+          (set index (add w64 index (constant w64 8))))
+    (loop (if (eq w64 index length) (exit))
+          (store w8 (add w64 destination index) (load w8 (add w64 source index)))
+          (set index (add w64 index (constant w64 1))))
+    (return (constant w64 0))))
+
+;;; Copies octets between octet vectors: pops the count, the start in the
+;;; destination, the destination, the start in the source and the source,
+;;; fixnums and octet vectors, and pushes the destination. The ranges are
+;;; within the vectors; when the vectors are the same, the ranges do not overlap.
+(rule copy-octets ()
+  :image ((opcode #xba))
+  :action
+  (let ((count (sar w64 (pop stack) (constant w64 1)))
+        (destination-start (sar w64 (pop stack) (constant w64 1)))
+        (destination (pop stack))
+        (source-start (sar w64 (pop stack) (constant w64 1)))
+        (source (pop stack)))
+    (call copy-memory (add w64 (add w64 source (constant w64 7)) source-start)
+          (add w64 (add w64 destination (constant w64 7)) destination-start)
+          count)
+    (push stack destination)))
 
 ;;; Calls the native code of the code object on the stack, which it replaces
 ;;; with the value that the code returns, or with NIL when the code object has
@@ -2090,12 +2131,14 @@
                          ;; The referent of a weak pointer is a pointer as well.
                          (if (eq w64 (and w64 first (constant w64 255)) (constant w64 255))
                              (call relocate-range (add w64 scan (constant w64 8)) (add w64 scan (constant w64 16))))
-                         ;; Native code is not kept in an image.
+                         ;; The address of native code is that of another process.
                          (if (eq w64 (and w64 first (constant w64 255)) (constant w64 79))
                              (store w64 (add w64 scan (constant w64 24)) (constant w64 0)))
                          (set scan (add w64 scan (call object-size first))))
                     (seq (call relocate-range scan (add w64 scan (constant w64 16)))
                          (set scan (add w64 scan (constant w64 16))))))))
+      ;; Native code is installed again, now that every pointer is relocated.
+      (call reinstall-native-code (address from-space) (add w64 (address from-space) length))
       (push stack (call relocate (load w64 (add w64 header (constant w64 56)))))
       (return (constant w64 0)))))
 
@@ -2428,3 +2471,48 @@
                  (set pc (call code-bytes function))
                  (dispatch))
             (jump-address entry))))))
+
+;;; Installs again the native code that each code object between START and END,
+;;; objects of the heap just loaded from an image, keeps in its fourth and
+;;; fifth slots. A code object whose native code cannot be installed runs its
+;;; bytecode.
+(routine reinstall-native-code ((start w64) (end w64))
+  :action
+  (let ((scan start)
+        (nil-value (add w64 (address nil-object) (constant w64 9))))
+    (loop (if (eq w64 scan end) (exit))
+          (let ((first (load w64 scan)))
+            (if (eq w64 (and w64 first (constant w64 15)) (constant w64 15))
+                (seq (if (and w64 (eq w64 (and w64 first (constant w64 255)) (constant w64 79))
+                              (ne w64 (load w64 (add w64 scan (constant w64 32))) nil-value))
+                         (call install-native (add w64 scan (constant w64 9))
+                               (load w64 (add w64 scan (constant w64 32)))
+                               (load w64 (add w64 scan (constant w64 40)))))
+                     (set scan (add w64 scan (call object-size first))))
+                (set scan (add w64 scan (constant w64 16))))))
+    (return (constant w64 0))))
+
+;;; Pops a simple vector and stores in it, from its first element, the code
+;;; objects of the current space that have no native code, as many as it holds;
+;;; pushes their number, a fixnum. It allocates nothing. After a collection,
+;;; the current space holds only live objects.
+(rule code-objects ()
+  :image ((opcode #xbb))
+  :action
+  (let ((vector (pop stack))
+        (scan (load w64 (add w64 (address heap-state) (constant w64 16))))
+        (end (load w64 (address heap-state)))
+        (count (constant w64 0)))
+    (let ((capacity (sar w64 (load w64 (sub w64 vector (constant w64 1))) (constant w64 1))))
+      (loop (if (eq w64 scan end) (exit))
+            (if (eq w64 count capacity) (exit))
+            (let ((first (load w64 scan)))
+              (if (eq w64 (and w64 first (constant w64 15)) (constant w64 15))
+                  (seq (if (and w64 (eq w64 (and w64 first (constant w64 255)) (constant w64 79))
+                                (eq w64 (load w64 (add w64 scan (constant w64 24))) (constant w64 0)))
+                           (seq (store w64 (add w64 vector (shl w64 (add w64 count (constant w64 1)) (constant w64 3)))
+                                       (add w64 scan (constant w64 9)))
+                                (set count (add w64 count (constant w64 1)))))
+                       (set scan (add w64 scan (call object-size first))))
+                  (set scan (add w64 scan (constant w64 16)))))))
+    (push stack (shl w64 count (constant w64 1)))))

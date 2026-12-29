@@ -664,3 +664,39 @@ catch frames of either kind, and trap."
                                    end
                                    (local-ref 1) (return-single))))))
 (register-test 'test-native-calls)
+
+(defun test-native-code-in-images ()
+  "An image keeps native code, which the kernel installs again when it starts
+from the image, and COPY-OCTETS copies a range of octets."
+  (let* ((directory (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory)))
+         (image (host-path (merge-pathnames "native.image" directory))))
+    (ensure-directories-exist directory)
+    (multiple-value-bind (setup data) (native-function '((push-fixnum 33) (return-single)))
+      (check "a program with a native function saves an image"
+             (= 0 (status (append `((global-ref 1) (jump-if-not-nil restarted))
+                                  setup
+                                  `((global-set 1)
+                                    (push-function) (literal-octets path ,(+ (length image) 1)) (save-image)
+                                    (jump-if-nil failed)
+                                    (push-fixnum 0) (halt)
+                                    failed (push-fixnum 1) (halt)
+                                    restarted (global-ref 1) (call 0) (halt))
+                                  data
+                                  `(path (:octets ,image 0)))))))
+    (check "the native code of the image runs when the kernel starts from it"
+           (= 33 (nth-value 2 (uiop:run-program (kernel-command (kernel) image)
+                                                :ignore-error-status t)))))
+  (check "COPY-OCTETS copies a range of octets"
+         (= 100 (status '((literal-octets source 5) (push-fixnum 1)
+                          (literal-octets destination 3) (push-fixnum 0) (push-fixnum 3) (copy-octets)
+                          (push-fixnum 2) (raw-ref8) (halt)
+                          source (:octets "abcde") destination (:octets "xyz"))))))
+(register-test 'test-native-code-in-images)
+
+(defun test-code-objects ()
+  "CODE-OBJECTS finds the code objects without native code."
+  (check "the program's own code object is found"
+         (<= 1 (status '((push-fixnum 31) (push-fixnum 11) (push-fixnum 11) (allocate-object)
+                         (dup) (push-fixnum 0) (push-fixnum 10) (object-set) (drop)
+                         (code-objects) (halt))))))
+(register-test 'test-code-objects)
