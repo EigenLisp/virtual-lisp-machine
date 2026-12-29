@@ -1,0 +1,108 @@
+# Changelog
+
+The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), by the rule of the [plan](https://github.com/EigenLisp/design-specification/blob/main/plan/02-decisions.md), decision 2.4, item 7: each merged pull request that changes the VLM gives it a new version. The versions up to 0.8.2 were assigned on 2026-12-29 by that rule, and may differ from those that `eigl-vlm.asd` stated at the time. Pull request #6, a comment only, gave no version.
+
+## [0.8.2] - 2026-12-29
+
+[#12](https://github.com/EigenLisp/virtual-lisp-machine/pull/12)
+
+### Changed
+
+- The routines of the call path are inline (`code-bytes`, `native-entry`, `enter-function`, `return-from-function`, `enter-native`, `return-from-native-frame` and `move-to-caller-frame`), so that calls and returns in the interpreter call no routines.
+
+## [0.8.1] - 2026-12-29
+
+[#11](https://github.com/EigenLisp/virtual-lisp-machine/pull/11)
+
+### Changed
+
+- Native code calls a callee that has native code directly, making its frame itself, and returns and makes tail calls inline (VLM draft 0, 5.4, items 2 and 6).
+
+## [0.8.0] - 2026-12-29
+
+[#10](https://github.com/EigenLisp/virtual-lisp-machine/pull/10)
+
+### Added
+
+- The native call path (VLM draft 0, 5.4): the entry `native-call`, frames with the native return marker, nested interpreters, and tail calls that stay proper between native code and bytecode.
+- The native actions of the instructions of calls, returns and exit points, and catch and cleanup frames of 64 octets that record the continuation of either kind.
+- The instructions `copy-octets` and `code-objects`.
+
+### Changed
+
+- Code objects have five boxed slots; their native code and its relocations are kept in images and installed again when an image is loaded.
+
+## [0.7.0] - 2026-12-29
+
+[#9](https://github.com/EigenLisp/virtual-lisp-machine/pull/9)
+
+### Added
+
+- The code space, outside the moving heap, and the instruction `install-code`, with relocations against the linkage table of the kernel.
+
+### Changed
+
+- Code objects have a third boxed slot, the address of their native code; their instructions begin at +32.
+
+## [0.6.0] - 2026-12-28
+
+[#8](https://github.com/EigenLisp/virtual-lisp-machine/pull/8)
+
+### Added
+
+- Floating-point exceptions: the operations on doubles trap with codes 15 to 18 for overflow, underflow, division by zero and an invalid operation, unless masked; the instructions `float-trap-mask` and `set-float-trap-mask`.
+
+## [0.5.0] - 2026-12-28
+
+[#7](https://github.com/EigenLisp/virtual-lisp-machine/pull/7)
+
+### Added
+
+- Weak pointers (widetag #xFF), which the collector and the image loader update.
+
+## [0.4.0] - 2026-12-25
+
+[#5](https://github.com/EigenLisp/virtual-lisp-machine/pull/5)
+
+### Added
+
+- Forwarding objects (widetag #xDF) and the instruction `forward-object`, which the accessors of objects and the collector follow.
+- The instruction `time-zone`.
+
+## [0.3.0] - 2026-12-23
+
+[#4](https://github.com/EigenLisp/virtual-lisp-machine/pull/4)
+
+### Added
+
+- The instruction `symbol-function`, which reports an undefined function by its name.
+- The instruction `entropy`.
+- The widetags of complex numbers, simple bit vectors and array headers.
+
+## [0.2.0] - 2026-12-23
+
+[#3](https://github.com/EigenLisp/virtual-lisp-machine/pull/3)
+
+### Added
+
+- The system interface: instructions for files, directories, time, the environment, processes and sockets, over an operating-system layer for Linux and for Windows.
+- The instructions `name-server` and `heap-in-use`.
+
+## [0.1.0] - 2026-12-22
+
+[#2](https://github.com/EigenLisp/virtual-lisp-machine/pull/2)
+
+### Added
+
+- The VLM of the proof-of-concept pass: its description, from which the Metamachine generates the kernel for x86-64 Linux.
+
+[0.8.2]: https://github.com/EigenLisp/virtual-lisp-machine/pull/12
+[0.8.1]: https://github.com/EigenLisp/virtual-lisp-machine/pull/11
+[0.8.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/10
+[0.7.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/9
+[0.6.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/8
+[0.5.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/7
+[0.4.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/5
+[0.3.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/4
+[0.2.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/3
+[0.1.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/2
