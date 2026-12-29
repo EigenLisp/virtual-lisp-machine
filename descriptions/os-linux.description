@@ -290,3 +290,16 @@
 ;;; Core does.
 (routine os-time-zone ((out w64) (length w64))
   :action (return (constant w64 -38)))
+
+;;; The code space (plan decision 2.22): SIZE octets of memory, readable and
+;;; writable, mapped at HINT where the host allows; mmap returns the address,
+;;; or a negated error number.
+(routine os-reserve-code ((hint w64) (size w64))
+  :action (return (system-call 9 hint size (constant w64 3) (constant w64 34)
+                               (constant w64 18446744073709551615) (constant w64 0))))
+
+;;; Makes LENGTH octets of pages from START readable and writable, when
+;;; EXECUTABLE is 0, or readable and executable, when it is 1. Returns 0 on
+;;; success.
+(routine os-protect-code ((start w64) (length w64) (executable w64))
+  :action (return (system-call 10 start length (add w64 (constant w64 3) (shl w64 executable (constant w64 1))))))
