@@ -389,6 +389,7 @@
 
 ;;; The address of the first octet of the code of the tagged function FN.
 (routine code-bytes ((fn w64))
+  :inline t
   :action
   (return (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 39))))
 
@@ -448,6 +449,7 @@
 ;;; Enters the function below COUNT arguments on the stack, returning to
 ;;; RETURN-OFFSET in the code of the current function.
 (routine enter-function ((count w64) (return-offset w64))
+  :inline t
   :action
   (seq ;; The object stack must keep 64 KiB in reserve below its top of use;
        ;; exhausting it is fatal (trap code 13).
@@ -480,6 +482,7 @@
 
 ;;; Returns from the current function with the value on the top of the stack.
 (routine return-from-function ()
+  :inline t
   :action
   (let ((value (pop stack))
         (count (sar w64 (load w64 frame) (constant w64 1)))
@@ -595,6 +598,7 @@
 ;;; makes its frame, with the native return marker #x6B in its return slot, and
 ;;; sets FRAME and FUNCTION, but not the program counter (VLM draft 0, 5.4).
 (routine enter-native ((count w64))
+  :inline t
   :action
   (seq (if (lt-u w64 stack (add w64 (address object-stack) (constant w64 65536)))
            (call fatal (constant w64 13)))
@@ -610,6 +614,7 @@
 ;;; Returns from the frame of a native call with the value on the top of the
 ;;; stack: restores STACK, FRAME and FUNCTION, and pushes the value.
 (routine return-from-native-frame ()
+  :inline t
   :action
   (let ((value (pop stack))
         (count (sar w64 (load w64 frame) (constant w64 1)))
@@ -622,6 +627,7 @@
 
 ;;; The address of the native code of the function FN, or 0.
 (routine native-entry ((fn w64))
+  :inline t
   :action (return (load w64 (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 15)))))
 
 ;;; Instructions: constants and the stack
@@ -915,6 +921,7 @@
 ;;; to those of the caller. The return slot of the frame is kept in
 ;;; NATIVE-TRANSFER, +24, for the frame of the callee.
 (routine move-to-caller-frame ((count w64))
+  :inline t
   :action
   (let ((old-count (sar w64 (load w64 frame) (constant w64 1)))
         (caller (load w64 (add w64 frame (constant w64 16))))
