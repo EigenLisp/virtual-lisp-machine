@@ -2510,7 +2510,7 @@
               (if (eq w64 (and w64 first (constant w64 15)) (constant w64 15))
                   (seq (if (and w64 (eq w64 (and w64 first (constant w64 255)) (constant w64 79))
                                 (eq w64 (load w64 (add w64 scan (constant w64 24))) (constant w64 0)))
-                           (seq (store w64 (add w64 vector (shl w64 (add w64 count (constant w64 1)) (constant w64 3)))
+                           (seq (store w64 (add w64 vector (add w64 (shl w64 count (constant w64 3)) (constant w64 7)))
                                        (add w64 scan (constant w64 9)))
                                 (set count (add w64 count (constant w64 1)))))
                        (set scan (add w64 scan (call object-size first))))

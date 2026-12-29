@@ -695,8 +695,10 @@ from the image, and COPY-OCTETS copies a range of octets."
 
 (defun test-code-objects ()
   "CODE-OBJECTS finds the code objects without native code."
-  (check "the program's own code object is found"
-         (<= 1 (status '((push-fixnum 31) (push-fixnum 11) (push-fixnum 11) (allocate-object)
+  (check "the code objects are found, and stored as elements of the vector"
+         (= 79 (status '((push-fixnum 31) (push-fixnum 11) (push-fixnum 11) (allocate-object)
                          (dup) (push-fixnum 0) (push-fixnum 10) (object-set) (drop)
-                         (code-objects) (halt))))))
+                         (dup) (code-objects) (drop)
+                         ;; The widetag of the first element, a code object.
+                         (push-fixnum 1) (object-ref) (widetag-of) (halt))))))
 (register-test 'test-code-objects)
