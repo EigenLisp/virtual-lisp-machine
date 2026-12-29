@@ -27,6 +27,12 @@
 ;;;; pointer, #xFF, declares no boxed slot and one word, its referent, which the
 ;;;; collector does not scan but updates after copying (VLM draft 0, 3.6).
 ;;;;
+;;;; A code object has three boxed slots: its constants, its length in octets as
+;;;; a fixnum, and the address of its native code in the code space, or 0 when
+;;;; it has none; its instructions follow (plan decision 2.22). The address is
+;;;; aligned to 16 octets, so it reads as a fixnum. An image does not keep
+;;;; native code: the loader sets the third slot of every code object to 0.
+;;;;
 ;;;; Frames on the object stack (it grows toward lower addresses). After a
 ;;;; call of N arguments, FRAME points at: +0 the argument count, +8 the return
 ;;;; offset (both as fixnums), +16 the calling function, +24 the calling frame;
@@ -75,6 +81,17 @@
 ;;; exception (1 overflow, 2 underflow, 4 division by zero, 8 invalid
 ;;; operation). It is zero when the VLM starts, so that every trap is enabled.
 (data float-trap-mask :reserve 8)
+;;; The code space (plan decision 2.22; VLM draft 0, 4.1 and 7.9). CODE-SPACE:
+;;; +0 base, or 0 when the host gives none, +8 end, +16 the first octet never
+;;; allocated, +24 the number of entries of CODE-TABLE in use. Each entry of
+;;; CODE-TABLE, of three words, records a range of the code space: its owner,
+;;; a code object, or 0 when the range is free, its start and its length. The
+;;; owners are held weakly: after each collection, the range of an owner that
+;;; did not survive is freed. LINKAGE holds the addresses of the routines and
+;;; data of the kernel, which relocations of native code name by their index.
+(data code-space :reserve 32)
+(data code-table :reserve 393216)
+(data linkage :linkage t)
 
 ;;; HEAP-STATE: +0 allocation pointer, +8 allocation limit, +16 base of the
 ;;; current space, +24 base of the other space, +32 scan pointer of the
@@ -116,6 +133,18 @@
    ;; With an argument, the kernel starts from the image it names; without,
    ;; from its program.
    (call os-initialize (entry-stack))
+   ;; The code space, reserved after the data of the kernel, so that native code
+   ;; reaches the kernel with displacements of 32 bits where the host allows.
+   (let ((base (call os-reserve-code
+                     (and w64 (add w64 (address code-space) (constant w64 67108864))
+                          (not w64 (constant w64 4095)))
+                     (constant w64 67108864))))
+     (if (and w64 (ne w64 base (constant w64 0))
+              (lt-u w64 base (constant w64 18446744073709547520)))
+         (seq (store w64 (address code-space) base)
+              (store w64 (add w64 (address code-space) (constant w64 8))
+                     (add w64 base (constant w64 67108864)))
+              (store w64 (add w64 (address code-space) (constant w64 16)) base))))
    (if (lt-u w64 (constant w64 1) (call os-argument-count))
        (let ((length (call os-argument (constant w64 1) (address image-path) (constant w64 4095))))
          (if (lt-u w64 (constant w64 4095) length) (call fatal (constant w64 15)))
@@ -168,19 +197,19 @@
         (return (constant w64 0)))))
 
 ;;; Returns a tagged code object holding LENGTH octets copied from SOURCE, with
-;;; no constants. SOURCE must not be in the heap.
+;;; no constants and no native code. SOURCE must not be in the heap.
 (routine make-code-from ((length w64) (source w64))
   :action
   (let ((words (shr w64 (add w64 length (constant w64 7)) (constant w64 3))))
-    (let ((base (call allocate (shl w64 (add w64 words (constant w64 3)) (constant w64 3)))))
-      (store w64 base (or w64 (shl w64 (add w64 words (constant w64 2)) (constant w64 32))
-                           (constant w64 591)))
+    (let ((base (call allocate (shl w64 (add w64 words (constant w64 4)) (constant w64 3)))))
+      (store w64 base (or w64 (shl w64 (add w64 words (constant w64 3)) (constant w64 32))
+                           (constant w64 847)))
       (store w64 (add w64 base (constant w64 8))
              (add w64 (address nil-object) (constant w64 9)))
       (store w64 (add w64 base (constant w64 16)) (shl w64 length (constant w64 1)))
       (let ((index (constant w64 0)))
         (loop (if (eq w64 index length) (exit))
-              (store w8 (add w64 (add w64 base (constant w64 24)) index)
+              (store w8 (add w64 (add w64 base (constant w64 32)) index)
                      (load w8 (add w64 source index)))
               (set index (add w64 index (constant w64 1)))))
       (return (add w64 base (constant w64 9))))))
@@ -278,10 +307,27 @@
                        (store w64 (add w64 state (constant w64 32))
                               (add w64 scan (constant w64 16))))))))
     (call update-weak-pointers)
+    (call sweep-code-space)
     (set function (load w64 (add w64 state (constant w64 48))))
     (if (ne w64 function (constant w64 0))
         (set pc (add w64 (call code-bytes function)
                      (load w64 (add w64 state (constant w64 56))))))
+    (return (constant w64 0))))
+
+;;; Frees the range of every entry of CODE-TABLE whose owner did not survive
+;;; the collection, and updates the owners that did, after the weak pointers.
+(routine sweep-code-space ()
+  :action
+  (let ((index (constant w64 0))
+        (count (load w64 (add w64 (address code-space) (constant w64 24)))))
+    (loop (if (eq w64 index count) (exit))
+          (let ((entry (add w64 (address code-table) (mul w64 index (constant w64 24)))))
+            (if (ne w64 (load w64 entry) (constant w64 0))
+                (let ((owner (call weak-referent (load w64 entry))))
+                  (if (eq w64 owner (constant w64 27))
+                      (store w64 entry (constant w64 0))
+                      (store w64 entry owner)))))
+          (set index (add w64 index (constant w64 1))))
     (return (constant w64 0))))
 
 ;;; Updates every weak pointer in the current space, after the copied objects
@@ -341,7 +387,7 @@
 ;;; The address of the first octet of the code of the tagged function FN.
 (routine code-bytes ((fn w64))
   :action
-  (return (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 15))))
+  (return (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 23))))
 
 ;;; Forwards every word in the range [START, END).
 (routine forward-range ((start w64) (end w64))
@@ -1117,19 +1163,129 @@
   :action (let ((length (sar w64 (load w64 (sub w64 (peek stack 1) (constant w64 1)))
                              (constant w64 1))))
             (let ((words (shr w64 (add w64 length (constant w64 7)) (constant w64 3))))
-              (let ((base (call allocate (shl w64 (add w64 words (constant w64 3)) (constant w64 3))))
+              (let ((base (call allocate (shl w64 (add w64 words (constant w64 4)) (constant w64 3))))
                     (constants (pop stack))
                     (octets (pop stack))
                     (index (constant w64 0)))
-                (store w64 base (or w64 (shl w64 (add w64 words (constant w64 2)) (constant w64 32))
-                                    (constant w64 591)))
+                (store w64 base (or w64 (shl w64 (add w64 words (constant w64 3)) (constant w64 32))
+                                    (constant w64 847)))
                 (store w64 (add w64 base (constant w64 8)) constants)
                 (store w64 (add w64 base (constant w64 16)) (shl w64 length (constant w64 1)))
                 (loop (if (eq w64 index length) (exit))
-                      (store w8 (add w64 (add w64 base (constant w64 24)) index)
+                      (store w8 (add w64 (add w64 base (constant w64 32)) index)
                              (load w8 (add w64 (add w64 octets (constant w64 7)) index)))
                       (set index (add w64 index (constant w64 1))))
                 (push stack (add w64 base (constant w64 9)))))))
+
+
+;;; Native code (plan decision 2.22; VLM draft 0, 7.9)
+
+;;; Returns an entry of CODE-TABLE for a range of SIZE octets of the code space,
+;;; free and without an owner: the first free entry long enough, or a new one
+;;; at the end of the space. Returns 0 when there is no code space, or no room.
+(routine code-space-allocate ((size w64))
+  :action
+  (let ((state (address code-space))
+        (index (constant w64 0)))
+    (if (eq w64 (load w64 state) (constant w64 0)) (return (constant w64 0)))
+    (let ((count (load w64 (add w64 state (constant w64 24)))))
+      (loop (if (eq w64 index count) (exit))
+            (let ((entry (add w64 (address code-table) (mul w64 index (constant w64 24)))))
+              (if (and w64 (eq w64 (load w64 entry) (constant w64 0))
+                       (le-u w64 size (load w64 (add w64 entry (constant w64 16)))))
+                  (return entry)))
+            (set index (add w64 index (constant w64 1))))
+      (if (eq w64 count (constant w64 16384)) (return (constant w64 0)))
+      (let ((start (load w64 (add w64 state (constant w64 16)))))
+        (if (lt-u w64 (load w64 (add w64 state (constant w64 8))) (add w64 start size))
+            (return (constant w64 0)))
+        (let ((entry (add w64 (address code-table) (mul w64 count (constant w64 24)))))
+          (store w64 entry (constant w64 0))
+          (store w64 (add w64 entry (constant w64 8)) start)
+          (store w64 (add w64 entry (constant w64 16)) size)
+          (store w64 (add w64 state (constant w64 16)) (add w64 start size))
+          (store w64 (add w64 state (constant w64 24)) (add w64 count (constant w64 1)))
+          (return entry))))))
+
+;;; Makes the pages that hold LENGTH octets from START writable, when EXECUTABLE
+;;; is 0, or executable, when it is 1, but never both. Returns 0 on success.
+(routine code-space-protect ((start w64) (length w64) (executable w64))
+  :action
+  (let ((first (and w64 start (not w64 (constant w64 4095))))
+        (end (and w64 (add w64 (add w64 start length) (constant w64 4095)) (not w64 (constant w64 4095)))))
+    (return (call os-protect-code first (sub w64 end first) executable))))
+
+;;; Installs native code for a code object: pops a simple vector of
+;;; relocations, or NIL, an octet vector of native code, and the code object.
+;;; The code is copied into a range of the code space, and each relocation, four
+;;; fixnums, is applied: a kind, the position of its field in the code, the
+;;; index of an entry of LINKAGE, and the position of the end of its
+;;; instruction. Kind 0 stores the address of the entry in a field of 64 bits;
+;;; kind 1 stores, in a field of 32 bits, the address less that of the end of
+;;; the instruction. The range then becomes executable, and is recorded as the
+;;; native code of the code object, which is pushed. NIL is pushed instead when
+;;; the host gives no code space, there is no room, the pages cannot be made
+;;; writable or executable, or a displacement does not fit in 32 bits.
+(rule install-code ()
+  :image ((opcode #xb8))
+  :action
+  (let ((relocations (pop stack))
+        (octets (pop stack))
+        (code (pop stack))
+        (nil-value (add w64 (address nil-object) (constant w64 9))))
+    (let ((length (sar w64 (load w64 (sub w64 octets (constant w64 1))) (constant w64 1))))
+      (let ((entry (call code-space-allocate (and w64 (add w64 length (constant w64 15))
+                                                       (not w64 (constant w64 15)))))
+            (failed (constant w64 1)))
+        (if (ne w64 entry (constant w64 0))
+            (let ((start (load w64 (add w64 entry (constant w64 8))))
+                  (index (constant w64 0)))
+              (if (eq w64 (call code-space-protect start length (constant w64 0)) (constant w64 0))
+                  (seq
+                   (set failed (constant w64 0))
+                   (loop (if (eq w64 index length) (exit))
+                         (store w8 (add w64 start index) (load w8 (add w64 (add w64 octets (constant w64 7)) index)))
+                         (set index (add w64 index (constant w64 1))))
+                   (if (ne w64 relocations nil-value)
+                       (let ((count (and w64 (shr w64 (load w64 (sub w64 relocations (constant w64 9))) (constant w64 8))
+                                         (constant w64 16777215)))
+                             (slot (sub w64 relocations (constant w64 1))))
+                         (set index (constant w64 0))
+                         (loop (if (le-u w64 count index) (exit))
+                               (let ((kind (sar w64 (load w64 slot) (constant w64 1)))
+                                     (field (add w64 start (sar w64 (load w64 (add w64 slot (constant w64 8))) (constant w64 1))))
+                                     (value (load w64 (add w64 (address linkage)
+                                                           (shl w64 (sar w64 (load w64 (add w64 slot (constant w64 16))) (constant w64 1))
+                                                                (constant w64 3)))))
+                                     (end (add w64 start (sar w64 (load w64 (add w64 slot (constant w64 24))) (constant w64 1)))))
+                                 (if (eq w64 kind (constant w64 0))
+                                     (store w64 field value)
+                                     (let ((displacement (sub w64 value end)))
+                                       (if (lt-u w64 (add w64 displacement (constant w64 2147483648)) (constant w64 4294967296))
+                                           (store w32 field displacement)
+                                           (set failed (constant w64 1))))))
+                               (set slot (add w64 slot (constant w64 32)))
+                               (set index (add w64 index (constant w64 4))))))
+                   (if (ne w64 (call code-space-protect start length (constant w64 1)) (constant w64 0))
+                       (set failed (constant w64 1)))
+                   (if (eq w64 failed (constant w64 0))
+                       (seq (store w64 entry code)
+                            (store w64 (add w64 code (constant w64 15)) start)))))))
+        (if (eq w64 failed (constant w64 0))
+            (push stack code)
+            (push stack nil-value))))))
+
+;;; Calls the native code of the code object on the stack, which it replaces
+;;; with the value that the code returns, or with NIL when the code object has
+;;; no native code. The native code is called as a routine without arguments:
+;;; it may change any scratch register, and returns a tagged value.
+(rule call-native ()
+  :image ((opcode #xb9))
+  :action
+  (let ((address (load w64 (add w64 (pop stack) (constant w64 15)))))
+    (if (eq w64 address (constant w64 0))
+        (push stack (add w64 (address nil-object) (constant w64 9)))
+        (push stack (call-address address)))))
 
 ;;; Fixnums. Operands that are not fixnums, and results that overflow, trap.
 
@@ -1721,6 +1877,9 @@
                          ;; The referent of a weak pointer is a pointer as well.
                          (if (eq w64 (and w64 first (constant w64 255)) (constant w64 255))
                              (call relocate-range (add w64 scan (constant w64 8)) (add w64 scan (constant w64 16))))
+                         ;; Native code is not kept in an image.
+                         (if (eq w64 (and w64 first (constant w64 255)) (constant w64 79))
+                             (store w64 (add w64 scan (constant w64 24)) (constant w64 0)))
                          (set scan (add w64 scan (call object-size first))))
                     (seq (call relocate-range scan (add w64 scan (constant w64 16)))
                          (set scan (add w64 scan (constant w64 16))))))))
