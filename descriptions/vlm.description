@@ -1429,9 +1429,10 @@
                          (store w8 (add w64 start index) (load w8 (add w64 (add w64 octets (constant w64 7)) index)))
                          (set index (add w64 index (constant w64 1))))
                    (if (ne w64 relocations nil-value)
-                       (let ((count (and w64 (shr w64 (load w64 (sub w64 relocations (constant w64 9))) (constant w64 8))
-                                         (constant w64 16777215)))
-                             (slot (sub w64 relocations (constant w64 1))))
+                       ;; A simple vector holds its length, a fixnum, in its first
+                       ;; slot, and its elements after it.
+                       (let ((count (sar w64 (load w64 (sub w64 relocations (constant w64 1))) (constant w64 1)))
+                             (slot (add w64 relocations (constant w64 7))))
                          (set index (constant w64 0))
                          (loop (if (le-u w64 count index) (exit))
                                (let ((kind (sar w64 (load w64 slot) (constant w64 1)))

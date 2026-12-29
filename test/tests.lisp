@@ -497,9 +497,12 @@ table of the kernel of the tests."
 four fixnums: a kind, the position of a field, an index of the linkage table
 and the position of the end of the instruction."
   (let ((values (apply #'append relocations)))
-    (append `((push-fixnum 31) (push-fixnum ,(length values)) (push-fixnum ,(length values)) (allocate-object))
+    ;; A simple vector holds its length in its first slot, as in Core.
+    (append `((push-fixnum 31) (push-fixnum ,(1+ (length values))) (push-fixnum ,(1+ (length values)))
+              (allocate-object)
+              (dup) (push-fixnum 0) (push-fixnum ,(length values)) (object-set) (drop))
             (loop for value in values
-                  for index from 0
+                  for index from 1
                   append `((dup) (push-fixnum ,index) (push-fixnum ,value) (object-set) (drop))))))
 
 (defparameter +code-object+ '((literal-octets bytecode 1) (push-nil) (make-code))
