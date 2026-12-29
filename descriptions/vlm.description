@@ -506,9 +506,9 @@
               (if (eq w64 marker (constant w64 91))
                   (set probe (sub w64 probe (constant w64 24)))
                   (seq (if (and w64 (eq w64 marker (constant w64 59))
-                                (eq w64 (load w64 (sub w64 probe (constant w64 48))) tag))
+                                (eq w64 (load w64 (sub w64 probe (constant w64 64))) tag))
                            (seq (set found (constant w64 1)) (exit)))
-                       (set probe (sub w64 probe (constant w64 48)))))))
+                       (set probe (sub w64 probe (constant w64 64)))))))
       (if (eq w64 found (constant w64 0)) (return (constant w64 1))))
     (loop (let ((marker (load w64 (sub w64 pointer (constant w64 8)))))
             (if (eq w64 marker (constant w64 91))
@@ -516,7 +516,7 @@
                                      (constant w64 7))
                             (load w64 (sub w64 pointer (constant w64 16))))
                      (set pointer (sub w64 pointer (constant w64 24))))
-                (let ((base (sub w64 pointer (constant w64 48))))
+                (let ((base (sub w64 pointer (constant w64 64))))
                   (set stack (load w64 (add w64 base (constant w64 8))))
                   (set frame (load w64 (add w64 base (constant w64 16))))
                   (set function (load w64 (add w64 base (constant w64 24))))
@@ -537,19 +537,89 @@
                            (push stack tag)
                            (push stack value)
                            (push stack (constant w64 2))
-                           (set pc (add w64 (call code-bytes function)
-                                        (sar w64 (load w64 (add w64 base (constant w64 32)))
-                                             (constant w64 1))))
+                           (call set-transfer base)
                            (return (constant w64 0))))
                   (if (eq w64 (load w64 base) tag)
                       (seq (push stack value)
-                           (set pc (add w64 (call code-bytes function)
-                                        (sar w64 (load w64 (add w64 base (constant w64 32)))
-                                             (constant w64 1))))
+                           (call set-transfer base)
                            (return (constant w64 0))))
                   (set pointer base)))))
     (store w64 (add w64 state (constant w64 40)) pointer)
     (return (constant w64 0))))
+
+;;; Records the continuation of the catch or cleanup frame at BASE, which a
+;;; transfer to it is to follow (VLM draft 0, 5.4, item 7): in NATIVE-TRANSFER,
+;;; +0 the host stack pointer that the frame recorded, +8 1 when the
+;;; continuation is in native code and 0 when it is in bytecode, +16 the
+;;; address of the native continuation. The depth of the nested interpreters is
+;;; restored to that of the frame, and for bytecode the program counter is set.
+;;; The frame holds, at +32, the offset of its continuation in the bytecode or
+;;; the native code of its function, at +40 the host stack pointer, and at +48
+;;; the fixnum of twice the depth, plus 1 for native code.
+(routine set-transfer ((base w64))
+  :action
+  (let ((transfer (address native-transfer))
+        (kind (sar w64 (load w64 (add w64 base (constant w64 48))) (constant w64 1)))
+        (offset (sar w64 (load w64 (add w64 base (constant w64 32))) (constant w64 1))))
+    (store w64 (address native-levels) (shr w64 kind (constant w64 1)))
+    (store w64 transfer (load w64 (add w64 base (constant w64 40))))
+    (store w64 (add w64 transfer (constant w64 8)) (and w64 kind (constant w64 1)))
+    (if (eq w64 (and w64 kind (constant w64 1)) (constant w64 0))
+        (set pc (add w64 (call code-bytes function) offset))
+        (store w64 (add w64 transfer (constant w64 16))
+               (add w64 (load w64 (add w64 (load w64 (add w64 function (constant w64 3))) (constant w64 15)))
+                    offset)))
+    (return (constant w64 0))))
+
+;;; The nested interpreters (VLM draft 0, 5.4, item 4). NATIVE-LEVELS: +0 the
+;;; depth, then the host stack pointer at the entry of each nested interpreter.
+(routine push-level ((host w64))
+  :action
+  (let ((depth (load w64 (address native-levels))))
+    (if (eq w64 depth (constant w64 4096)) (call fatal (constant w64 17)))
+    (store w64 (add w64 (address native-levels) (shl w64 (add w64 depth (constant w64 1)) (constant w64 3))) host)
+    (store w64 (address native-levels) (add w64 depth (constant w64 1)))
+    (return (constant w64 0))))
+
+;;; Leaves the innermost nested interpreter: returns its host stack pointer.
+(routine pop-level ()
+  :action
+  (let ((depth (load w64 (address native-levels))))
+    (store w64 (address native-levels) (sub w64 depth (constant w64 1)))
+    (return (load w64 (add w64 (address native-levels) (shl w64 depth (constant w64 3)))))))
+
+;;; Enters the function below COUNT arguments on the stack for a native call:
+;;; makes its frame, with the native return marker #x6B in its return slot, and
+;;; sets FRAME and FUNCTION, but not the program counter (VLM draft 0, 5.4).
+(routine enter-native ((count w64))
+  :action
+  (seq (if (lt-u w64 stack (add w64 (address object-stack) (constant w64 65536)))
+           (call fatal (constant w64 13)))
+       (push stack frame)
+       (push stack function)
+       (push stack (constant w64 107))
+       (push stack (shl w64 count (constant w64 1)))
+       (set frame stack)
+       (set function (load w64 (add w64 stack (shl w64 (add w64 count (constant w64 4))
+                                                    (constant w64 3)))))
+       (return (constant w64 0))))
+
+;;; Returns from the frame of a native call with the value on the top of the
+;;; stack: restores STACK, FRAME and FUNCTION, and pushes the value.
+(routine return-from-native-frame ()
+  :action
+  (let ((value (pop stack))
+        (count (sar w64 (load w64 frame) (constant w64 1)))
+        (caller (load w64 (add w64 frame (constant w64 16)))))
+    (set stack (add w64 frame (shl w64 (add w64 count (constant w64 5)) (constant w64 3))))
+    (set frame (load w64 (add w64 frame (constant w64 24))))
+    (set function caller)
+    (push stack value)
+    (return (constant w64 0))))
+
+;;; The address of the native code of the function FN, or 0.
+(routine native-entry ((fn w64))
+  :action (return (load w64 (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 15)))))
 
 ;;; Instructions: constants and the stack
 
@@ -729,9 +799,23 @@
                                                      (constant w64 3))))
                      (call trap (constant w64 5) callee (constant w64 2))
                      (dispatch))
-                (seq (call enter-function count
-                           (sub w64 (add w64 pc (constant w64 2)) (call code-bytes function)))
-                     (dispatch)))))
+                (let ((entry (call native-entry callee)))
+                  (if (eq w64 entry (constant w64 0))
+                      (seq (call enter-function count
+                                 (sub w64 (add w64 pc (constant w64 2)) (call code-bytes function)))
+                           (dispatch))
+                      ;; The offset of the return is kept on the host stack,
+                      ;; since native code may run this instruction again.
+                      (seq (set-host-stack (sub w64 (host-stack) (constant w64 8)))
+                           (store w64 (host-stack)
+                                  (sub w64 (add w64 pc (constant w64 2)) (call code-bytes function)))
+                           (call enter-native count)
+                           (call-address entry)
+                           (set pc (add w64 (call code-bytes function) (load w64 (host-stack))))
+                           (set-host-stack (add w64 (host-stack) (constant w64 8)))
+                           (dispatch))))))
+  :native (seq (push stack (shl w64 count (constant w64 1)))
+               (call-entry native-call)))
 
 ;;; Calls the function below COUNT arguments in place of the current call:
 ;;; the arguments and the function replace those of the current frame.
@@ -743,35 +827,94 @@
                                                      (constant w64 3))))
                      (call trap (constant w64 5) callee (constant w64 2))
                      (dispatch))
-                (let ((old-count (sar w64 (load w64 frame) (constant w64 1)))
-                      (offset (sar w64 (load w64 (add w64 frame (constant w64 8))) (constant w64 1)))
-                      (caller (load w64 (add w64 frame (constant w64 16))))
-                      (caller-frame (load w64 (add w64 frame (constant w64 24))))
-                      (destination (add w64 frame (shl w64 (add w64 old-count (constant w64 5))
-                                                       (constant w64 3))))
-                      (index (add w64 count (constant w64 1))))
-                  ;; Move the callee and its arguments to the top of the
-                  ;; caller's frame, from the deepest word up.
-                  (loop (if (eq w64 index (constant w64 0)) (exit))
-                        (set index (sub w64 index (constant w64 1)))
-                        (set destination (sub w64 destination (constant w64 8)))
-                        (store w64 destination
-                               (load w64 (add w64 stack (shl w64 index (constant w64 3))))))
-                  (set stack destination)
-                  (set frame caller-frame)
-                  (set function caller)
-                  (call enter-function count offset)
-                  (dispatch)))))
+                (let ((entry (call native-entry callee)))
+                  (if (and w64 (ne w64 entry (constant w64 0))
+                           (ne w64 (load w64 (add w64 frame (constant w64 8))) (constant w64 107)))
+                      ;; From a frame that returns to bytecode: a call, and a
+                      ;; return of its value.
+                      (seq (call enter-native count)
+                           (call-address entry)
+                           (call return-from-function)
+                           (dispatch))
+                      (seq (call move-to-caller-frame count)
+                           (if (eq w64 entry (constant w64 0))
+                               (if (eq w64 (load w64 (add w64 (address native-transfer) (constant w64 24)))
+                                       (constant w64 107))
+                                   ;; Still a native call: this nested
+                                   ;; interpreter goes on with the callee.
+                                   (seq (call enter-native count)
+                                        (set pc (call code-bytes function))
+                                        (dispatch))
+                                   (seq (call enter-function count
+                                              (sar w64 (load w64 (add w64 (address native-transfer) (constant w64 24)))
+                                                   (constant w64 1)))
+                                        (dispatch)))
+                               ;; From a frame of a native call: leave this
+                               ;; nested interpreter, and jump to the callee.
+                               (seq (call enter-native count)
+                                    (set-host-stack (call pop-level))
+                                    (jump-address entry))))))))
+  :native (let ((callee (peek stack count)))
+            (if (ne w64 (and w64 callee (constant w64 15)) (constant w64 5))
+                (seq (set stack (add w64 stack (shl w64 (add w64 count (constant w64 1))
+                                                     (constant w64 3))))
+                     (call trap (constant w64 5) callee (constant w64 2))
+                     (dispatch))
+                (let ((entry (call native-entry callee)))
+                  (call move-to-caller-frame count)
+                  (call enter-native count)
+                  (if (eq w64 entry (constant w64 0))
+                      (seq (call push-level (host-stack))
+                           (set pc (call code-bytes function))
+                           (interpret))
+                      (jump-address entry))))))
+
+;;; Moves the callee and its COUNT arguments, on the top of the stack, to the
+;;; top of the caller's frame, for a tail call, and restores FRAME and FUNCTION
+;;; to those of the caller. The return slot of the frame is kept in
+;;; NATIVE-TRANSFER, +24, for the frame of the callee.
+(routine move-to-caller-frame ((count w64))
+  :action
+  (let ((old-count (sar w64 (load w64 frame) (constant w64 1)))
+        (caller (load w64 (add w64 frame (constant w64 16))))
+        (caller-frame (load w64 (add w64 frame (constant w64 24))))
+        (destination (add w64 frame (shl w64 (add w64 old-count (constant w64 5))
+                                         (constant w64 3))))
+        (index (add w64 count (constant w64 1))))
+    (store w64 (add w64 (address native-transfer) (constant w64 24))
+           (load w64 (add w64 frame (constant w64 8))))
+    ;; Move the callee and its arguments to the top of the caller's frame,
+    ;; from the deepest word up.
+    (loop (if (eq w64 index (constant w64 0)) (exit))
+          (set index (sub w64 index (constant w64 1)))
+          (set destination (sub w64 destination (constant w64 8)))
+          (store w64 destination
+                 (load w64 (add w64 stack (shl w64 index (constant w64 3))))))
+    (set stack destination)
+    (set frame caller-frame)
+    (set function caller)
+    (return (constant w64 0))))
 
 (rule return ()
   :image ((opcode #x25))
-  :action (seq (call return-from-function) (dispatch)))
+  :action (if (eq w64 (load w64 (add w64 frame (constant w64 8))) (constant w64 107))
+              (seq (call return-from-native-frame)
+                   (set-host-stack (call pop-level))
+                   (host-return))
+              (seq (call return-from-function) (dispatch)))
+  :native (seq (call return-from-native-frame) (host-return)))
 
 (rule return-single ()
   :image ((opcode #x26))
   :action (seq (store w64 (address values-area) (constant w64 1))
-               (call return-from-function)
-               (dispatch)))
+               (if (eq w64 (load w64 (add w64 frame (constant w64 8))) (constant w64 107))
+                   (seq (call return-from-native-frame)
+                        (set-host-stack (call pop-level))
+                        (host-return))
+                   (seq (call return-from-function) (dispatch))))
+  :native (seq (store w64 (address values-area) (constant w64 1))
+               (call return-from-native-frame)
+               (host-return)))
 
 ;;; Multiple values
 
@@ -901,16 +1044,33 @@
                    (shl w64 (sub w64 (add w64 (add w64 pc (constant w64 5)) offset)
                                  (call code-bytes function))
                         (constant w64 1)))
-            (store w64 (add w64 pointer (constant w64 40)) (constant w64 59))
+            (store w64 (add w64 pointer (constant w64 40)) (host-stack))
+            (store w64 (add w64 pointer (constant w64 48))
+                   (shl w64 (load w64 (address native-levels)) (constant w64 2)))
+            (store w64 (add w64 pointer (constant w64 56)) (constant w64 59))
             (store w64 (add w64 (address heap-state) (constant w64 40))
-                   (add w64 pointer (constant w64 48)))))
+                   (add w64 pointer (constant w64 64))))
+  :native (let ((tag (pop stack))
+                (pointer (load w64 (add w64 (address heap-state) (constant w64 40)))))
+            (store w64 pointer tag)
+            (store w64 (add w64 pointer (constant w64 8)) stack)
+            (store w64 (add w64 pointer (constant w64 16)) frame)
+            (store w64 (add w64 pointer (constant w64 24)) function)
+            (store w64 (add w64 pointer (constant w64 32))
+                   (shl w64 (sub w64 (jump-target) (call native-entry function)) (constant w64 1)))
+            (store w64 (add w64 pointer (constant w64 40)) (host-stack))
+            (store w64 (add w64 pointer (constant w64 48))
+                   (add w64 (shl w64 (load w64 (address native-levels)) (constant w64 2)) (constant w64 2)))
+            (store w64 (add w64 pointer (constant w64 56)) (constant w64 59))
+            (store w64 (add w64 (address heap-state) (constant w64 40))
+                   (add w64 pointer (constant w64 64)))))
 
 ;;; Removes the catch or cleanup frame at the top of the binding stack.
 (rule frame-close ()
   :image ((opcode #x35))
   :action (store w64 (add w64 (address heap-state) (constant w64 40))
                  (sub w64 (load w64 (add w64 (address heap-state) (constant w64 40)))
-                      (constant w64 48))))
+                      (constant w64 64))))
 
 (rule throw ()
   :image ((opcode #x36))
@@ -918,7 +1078,10 @@
                 (tag (pop stack)))
             (if (eq w64 (call throw-to tag value) (constant w64 1))
                 (seq (call trap (constant w64 8) tag (constant w64 1)) (dispatch))
-                (dispatch))))
+                (seq (set-host-stack (load w64 (address native-transfer)))
+                     (if (ne w64 (load w64 (add w64 (address native-transfer) (constant w64 8))) (constant w64 0))
+                         (jump-address (load w64 (add w64 (address native-transfer) (constant w64 16))))
+                         (interpret))))))
 
 ;;; Establishes a cleanup frame, whose cleanup code is at OFFSET from the end
 ;;; of this instruction. Normal exit closes the frame with UNWIND-PROTECT-CLOSE
@@ -936,15 +1099,31 @@
                    (shl w64 (sub w64 (add w64 (add w64 pc (constant w64 5)) offset)
                                  (call code-bytes function))
                         (constant w64 1)))
-            (store w64 (add w64 pointer (constant w64 40)) (constant w64 75))
+            (store w64 (add w64 pointer (constant w64 40)) (host-stack))
+            (store w64 (add w64 pointer (constant w64 48))
+                   (shl w64 (load w64 (address native-levels)) (constant w64 2)))
+            (store w64 (add w64 pointer (constant w64 56)) (constant w64 75))
             (store w64 (add w64 (address heap-state) (constant w64 40))
-                   (add w64 pointer (constant w64 48)))))
+                   (add w64 pointer (constant w64 64))))
+  :native (let ((pointer (load w64 (add w64 (address heap-state) (constant w64 40)))))
+            (store w64 pointer (constant w64 0))
+            (store w64 (add w64 pointer (constant w64 8)) stack)
+            (store w64 (add w64 pointer (constant w64 16)) frame)
+            (store w64 (add w64 pointer (constant w64 24)) function)
+            (store w64 (add w64 pointer (constant w64 32))
+                   (shl w64 (sub w64 (jump-target) (call native-entry function)) (constant w64 1)))
+            (store w64 (add w64 pointer (constant w64 40)) (host-stack))
+            (store w64 (add w64 pointer (constant w64 48))
+                   (add w64 (shl w64 (load w64 (address native-levels)) (constant w64 2)) (constant w64 2)))
+            (store w64 (add w64 pointer (constant w64 56)) (constant w64 75))
+            (store w64 (add w64 (address heap-state) (constant w64 40))
+                   (add w64 pointer (constant w64 64)))))
 
 (rule unwind-protect-close ()
   :image ((opcode #x38))
   :action (seq (store w64 (add w64 (address heap-state) (constant w64 40))
                       (sub w64 (load w64 (add w64 (address heap-state) (constant w64 40)))
-                           (constant w64 48)))
+                           (constant w64 64)))
                ;; No throw is pending: the record is 0.
                (push stack (constant w64 0))))
 
@@ -964,7 +1143,10 @@
                                (pop stack))
                         (set index (sub w64 index (constant w64 1)))))
                 (call throw-to tag value)
-                (dispatch))))
+                (seq (set-host-stack (load w64 (address native-transfer)))
+                     (if (ne w64 (load w64 (add w64 (address native-transfer) (constant w64 8))) (constant w64 0))
+                         (jump-address (load w64 (add w64 (address native-transfer) (constant w64 16))))
+                         (interpret))))))
 
 ;;; Conses
 
@@ -1679,9 +1861,21 @@
                                                        (constant w64 3))))
                        (call trap (constant w64 5) callee (constant w64 1))
                        (dispatch))
-                  (seq (call enter-function count
-                             (sub w64 (add w64 pc (constant w64 1)) (call code-bytes function)))
-                       (dispatch))))))
+                  (let ((entry (call native-entry callee)))
+                    (if (eq w64 entry (constant w64 0))
+                        (seq (call enter-function count
+                                   (sub w64 (add w64 pc (constant w64 1)) (call code-bytes function)))
+                             (dispatch))
+                        (seq (set-host-stack (sub w64 (host-stack) (constant w64 8)))
+                             (store w64 (host-stack)
+                                    (sub w64 (add w64 pc (constant w64 1)) (call code-bytes function)))
+                             (call enter-native count)
+                             (call-address entry)
+                             (set pc (add w64 (call code-bytes function) (load w64 (host-stack))))
+                             (set-host-stack (add w64 (host-stack) (constant w64 8)))
+                             (dispatch)))))))
+  ;; The count is already on the stack as a fixnum.
+  :native (call-entry native-call))
 
 ;;; Pops a list of arguments and calls the function below it with them.
 (rule apply-list ()
@@ -1698,9 +1892,27 @@
                                                        (constant w64 3))))
                        (call trap (constant w64 5) callee (constant w64 1))
                        (dispatch))
-                  (seq (call enter-function count
-                             (sub w64 (add w64 pc (constant w64 1)) (call code-bytes function)))
-                       (dispatch))))))
+                  (let ((entry (call native-entry callee)))
+                    (if (eq w64 entry (constant w64 0))
+                        (seq (call enter-function count
+                                   (sub w64 (add w64 pc (constant w64 1)) (call code-bytes function)))
+                             (dispatch))
+                        (seq (set-host-stack (sub w64 (host-stack) (constant w64 8)))
+                             (store w64 (host-stack)
+                                    (sub w64 (add w64 pc (constant w64 1)) (call code-bytes function)))
+                             (call enter-native count)
+                             (call-address entry)
+                             (set pc (add w64 (call code-bytes function) (load w64 (host-stack))))
+                             (set-host-stack (add w64 (host-stack) (constant w64 8)))
+                             (dispatch)))))))
+  :native (let ((list (pop stack))
+                (count (constant w64 0)))
+            (loop (if (ne w64 (and w64 list (constant w64 15)) (constant w64 3)) (exit))
+                  (push stack (load w64 (sub w64 list (constant w64 3))))
+                  (set list (load w64 (add w64 list (constant w64 5))))
+                  (set count (add w64 count (constant w64 1))))
+            (push stack (shl w64 count (constant w64 1)))
+            (call-entry native-call)))
 
 ;;; Images
 
@@ -2169,3 +2381,49 @@
   :image ((opcode #xb7))
   :action (let ((out (pop stack)))
             (call push-result (call os-time-zone (call octets-address out) (call octets-length out)))))
+
+;;; Native calls (plan decision 2.22; VLM draft 0, 5.4)
+
+;;; NATIVE-LEVELS: the depth of the nested interpreters, then the host stack
+;;; pointer at the entry of each. NATIVE-TRANSFER: the continuation of a
+;;; transfer to a catch or cleanup frame (see SET-TRANSFER), and at +24 the
+;;; return slot of a frame that a tail call replaces.
+(data native-levels :reserve 32776)
+(data native-transfer :reserve 32)
+
+;;; The translation of instructions for native code: the program counter of an
+;;; instruction stands for the address of its bytecode, and a trap calls the
+;;; trap handler, global 0, through the native call, with the code as a fixnum
+;;; and the object, as the routine TRAP does for bytecode.
+(native
+ :program-counter (add w64 (call code-bytes function) (position))
+ :rewrite (((call trap ?code ?object ?length)
+            (seq (push stack (load w64 (address globals)))
+                 (push stack (shl w64 ?code (constant w64 1)))
+                 (push stack ?object)
+                 (push stack (constant w64 4))
+                 (call-entry native-call)))))
+
+;;; The native call (VLM draft 0, 5.4, item 2). Native code pushes the callee,
+;;; its arguments and their count, a fixnum, and calls this entry, which makes
+;;; the frame and jumps to the native code of the callee, leaving the return
+;;; address on the host stack, or enters a nested interpreter at its bytecode.
+;;; A callee that is not a function is replaced by a call of the trap handler
+;;; with the code 5 and the callee.
+(entry native-call
+  :action
+  (let ((count (sar w64 (pop stack) (constant w64 1))))
+    (let ((callee (peek stack count)))
+      (if (ne w64 (and w64 callee (constant w64 15)) (constant w64 5))
+          (seq (set stack (add w64 stack (shl w64 (add w64 count (constant w64 1)) (constant w64 3))))
+               (push stack (load w64 (address globals)))
+               (push stack (constant w64 10))
+               (push stack callee)
+               (set count (constant w64 2))))
+      (call enter-native count)
+      (let ((entry (call native-entry function)))
+        (if (eq w64 entry (constant w64 0))
+            (seq (call push-level (host-stack))
+                 (set pc (call code-bytes function))
+                 (dispatch))
+            (jump-address entry))))))
