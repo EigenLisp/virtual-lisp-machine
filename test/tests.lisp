@@ -484,3 +484,60 @@ system of the tests."
                          (global-ref 4) (push-fixnum 0) (raw-ref8) (halt)
                          local (:octets 127 0 0 1) a (:octets "A") buffer (:octets "x"))))))
 (register-test 'test-system-interface)
+
+;;; Native code (plan decision 2.22)
+
+(defun linkage-index (kind name)
+  "The index of the entry of KIND, :ROUTINE or :DATA, named NAME in the linkage
+table of the kernel of the tests."
+  (position (list kind name) (eigl-metamachine:kernel-linkage (vlm-machine :os *os*)) :test #'equal))
+
+(defun relocations (&rest relocations)
+  "Instructions that push a simple vector of the RELOCATIONS, each a list of
+four fixnums: a kind, the position of a field, an index of the linkage table
+and the position of the end of the instruction."
+  (let ((values (apply #'append relocations)))
+    (append `((push-fixnum 31) (push-fixnum ,(length values)) (push-fixnum ,(length values)) (allocate-object))
+            (loop for value in values
+                  for index from 0
+                  append `((dup) (push-fixnum ,index) (push-fixnum ,value) (object-set) (drop))))))
+
+(defparameter +code-object+ '((literal-octets bytecode 1) (push-nil) (make-code))
+  "Instructions that push a code object of one instruction, BYTECODE.")
+
+(defun test-native-code ()
+  "Native code installed in the code space is called, its relocations reach
+the linkage table, and the ranges of code objects that do not survive a
+collection are freed."
+  (check "installed code that returns 42 is called"
+         (= 42 (status `(,@+code-object+ (literal-octets native 11) (push-nil) (install-code)
+                         (call-native) (halt)
+                         bytecode (:octets 0)
+                         native (:octets #x48 #xB8 84 0 0 0 0 0 0 0 #xC3)))))
+  (check "a relocation of 64 bits holds the address of an item of data"
+         (= 1 (status `(,@+code-object+ (literal-octets native 15)
+                        ,@(relocations (list 0 2 (linkage-index :data "nil-object") 10))
+                        (install-code) (call-native) (push-nil) (eq) (jump-if-nil bad)
+                        (push-fixnum 1) (halt)
+                        bad (push-fixnum 2) (halt)
+                        bytecode (:octets 0)
+                        ;; movabsq $0, %rax; addq $9, %rax; ret
+                        native (:octets #x48 #xB8 0 0 0 0 0 0 0 0 #x48 #x83 #xC0 9 #xC3)))))
+  (check "a relocation of 32 bits calls a routine of the kernel"
+         (= (+ 21 (if (windows-p) 1 0))
+            (status `(,@+code-object+ (literal-octets native 13)
+                      ,@(relocations (list 1 1 (linkage-index :routine "os-host") 5))
+                      (install-code) (dup) (jump-if-nil none) (call-native) (halt)
+                      none (push-fixnum 99) (halt)
+                      bytecode (:octets 0)
+                      ;; call os_host; addq $21, %rax; shlq $1, %rax; ret
+                      native (:octets #xE8 0 0 0 0 #x48 #x83 #xC0 21 #x48 #xD1 #xE0 #xC3)))))
+  (check "the ranges of code objects that do not survive collections are reused"
+         (= 1 (status `((push-fixnum 20000)
+                        top (dup) (push-fixnum 0) (fixnum-eq) (jump-if-nil body) (push-fixnum 1) (halt)
+                        body ,@+code-object+ (literal-octets native 11) (push-nil) (install-code)
+                        (jump-if-nil fail) (collect) (drop) (push-fixnum 1) (fixnum-sub) (jump top)
+                        fail (push-fixnum 2) (halt)
+                        bytecode (:octets 0)
+                        native (:octets #x48 #xB8 84 0 0 0 0 0 0 0 #xC3))))))
+(register-test 'test-native-code)

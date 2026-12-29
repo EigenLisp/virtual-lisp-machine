@@ -17,8 +17,9 @@ permissions:
   contents: read
 
 env:
-  # The revision of the Metamachine used: its open pull request, until merged.
-  METAMACHINE_REF: windows-bcrypt
+  # The revision of the Metamachine used: its main branch, or an open pull
+  # request of the Metamachine that a pull request here depends on, until merged.
+  METAMACHINE_REF: main
 
 jobs:
   sbcl:

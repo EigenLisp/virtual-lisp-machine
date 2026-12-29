@@ -663,3 +663,27 @@
        (if (eq w64 (zext w64 w32 (host-call "GetTimeZoneInformation" out)) (constant w64 4294967295))
            (return (call host-error)))
        (return (constant w64 172))))
+
+;;; The code space (plan decision 2.22): SIZE octets of memory, readable and
+;;; writable, committed by VirtualAlloc at HINT where the host allows, and
+;;; elsewhere otherwise. Returns the address, or 0.
+(routine os-reserve-code ((hint w64) (size w64))
+  :action
+  (let ((base (host-call "VirtualAlloc" hint size (constant w64 12288) (constant w64 4))))
+    (if (eq w64 base (constant w64 0))
+        (set base (host-call "VirtualAlloc" (constant w64 0) size (constant w64 12288) (constant w64 4))))
+    (return base)))
+
+;;; Makes LENGTH octets of pages from START readable and writable
+;;; (PAGE_READWRITE), when EXECUTABLE is 0, or readable and executable
+;;; (PAGE_EXECUTE_READ), when it is 1, and then flushes the instruction cache of
+;;; the range. Returns 0 on success.
+(routine os-protect-code ((start w64) (length w64) (executable w64))
+  :action
+  (let ((succeeded (zext w64 w32 (host-call "VirtualProtect" start length
+                                            (add w64 (constant w64 4) (mul w64 executable (constant w64 28)))
+                                            (address os-scratch)))))
+    (if (eq w64 succeeded (constant w64 0)) (return (constant w64 1)))
+    (if (ne w64 executable (constant w64 0))
+        (host-call "FlushInstructionCache" (constant w64 18446744073709551615) start length))
+    (return (constant w64 0))))
