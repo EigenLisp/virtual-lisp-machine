@@ -14,7 +14,8 @@
            #:build-seeded-vlm
            #:write-instruction-table
            #:native-templates
-           #:translate-to-native)
+           #:translate-to-native
+           #:write-native-table)
   (:documentation "The EigenLisp VLM: expands the description of the Virtual Lisp
 Machine, builds its kernel for the host with the EigenLisp Metamachine, and
 assembles and runs programs on it."))
