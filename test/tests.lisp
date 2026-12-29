@@ -497,9 +497,12 @@ table of the kernel of the tests."
 four fixnums: a kind, the position of a field, an index of the linkage table
 and the position of the end of the instruction."
   (let ((values (apply #'append relocations)))
-    (append `((push-fixnum 31) (push-fixnum ,(length values)) (push-fixnum ,(length values)) (allocate-object))
+    ;; A simple vector holds its length in its first slot, as in Core.
+    (append `((push-fixnum 31) (push-fixnum ,(1+ (length values))) (push-fixnum ,(1+ (length values)))
+              (allocate-object)
+              (dup) (push-fixnum 0) (push-fixnum ,(length values)) (object-set) (drop))
             (loop for value in values
-                  for index from 0
+                  for index from 1
                   append `((dup) (push-fixnum ,index) (push-fixnum ,value) (object-set) (drop))))))
 
 (defparameter +code-object+ '((literal-octets bytecode 1) (push-nil) (make-code))
@@ -541,3 +544,161 @@ collection are freed."
                         bytecode (:octets 0)
                         native (:octets #x48 #xB8 84 0 0 0 0 0 0 0 #xC3))))))
 (register-test 'test-native-code)
+
+;;; The native call path (VLM draft 0, 5.4)
+
+(defvar *data-labels* 0
+  "The number of labels made for the data of native functions.")
+
+(defun native-function (program)
+  "Two values: instructions that push a function whose code holds the bytecode
+of PROGRAM, a list of instructions and labels of the VLM, and its native code,
+translated by TRANSLATE-TO-NATIVE and installed; and the data that those
+instructions refer to, to be placed at the end of the program."
+  (let* ((bytecode (assemble-program program (vlm-machine :os *os*)))
+         (bytecode-label (intern (format nil "BYTECODE-~D" (incf *data-labels*))))
+         (native-label (intern (format nil "NATIVE-~D" *data-labels*))))
+    (multiple-value-bind (native relocations) (translate-to-native bytecode :os *os*)
+      (values `((literal-octets ,bytecode-label ,(length bytecode)) (push-nil) (make-code)
+                (literal-octets ,native-label ,(length native))
+                ,@(if relocations (apply #'relocations relocations) '((push-nil)))
+                (install-code) (make-closure 0))
+              `(,bytecode-label (:octets ,@(coerce bytecode 'list))
+                ,native-label (:octets ,@(coerce native 'list)))))))
+
+(defun run-with-natives (main &rest functions)
+  "The exit status of the program MAIN, run as bytecode, after it has stored in
+global I + 1 the native function made of the Ith of FUNCTIONS, unless global 1
+holds one already."
+  (let ((setup '()) (data '()))
+    (loop for function in functions
+          for index from 1
+          do (multiple-value-bind (instructions function-data) (native-function function)
+               (setf setup (append setup instructions `((global-set ,index))))
+               (setf data (append data function-data))))
+    ;; Functions of MAIN run its code from its start: the setup runs once.
+    (status (append '((global-ref 1) (jump-if-not-nil start)) setup '(start) main data))))
+
+(defun test-native-calls ()
+  "Native functions are called from bytecode and from native code, call
+bytecode, recurse, make tail calls that do not grow the host stack, throw to
+catch frames of either kind, and trap."
+  (check "bytecode calls a native function, which returns 42"
+         (= 42 (run-with-natives '((global-ref 1) (call 0) (halt))
+                                 '((push-fixnum 42) (return-single)))))
+  (check "a native function calls a bytecode function with an argument"
+         (= 6 (run-with-natives '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil callee)
+                                  (global-ref 1) (push-function) (call 1) (halt)
+                                  callee (argument-ref 0) (push-fixnum 5) (fixnum-add) (return-single))
+                                ;; Calls its argument with 1, and returns the result.
+                                '((argument-ref 0) (push-fixnum 1) (call 1) (return-single)))))
+  (check "a native function recurses natively: the sum of 1 to 100 is 5050"
+         (= 186 (run-with-natives '((global-ref 1) (push-fixnum 100) (call 1)
+                                    (push-fixnum 256) (fixnum-truncate) (halt))
+                                  '((argument-ref 0) (push-fixnum 0) (fixnum-eq) (jump-if-nil step)
+                                    (push-fixnum 0) (return-single)
+                                    step
+                                    (argument-ref 0)
+                                    (push-function) (argument-ref 0) (push-fixnum 1) (fixnum-sub) (call 1)
+                                    (fixnum-add) (return-single)))))
+  (check "a native tail call of a million steps does not grow the host stack"
+         (= 3 (run-with-natives '((global-ref 1) (push-fixnum 1000000) (call 1) (halt))
+                                '((argument-ref 0) (push-fixnum 0) (fixnum-eq) (jump-if-nil step)
+                                  (push-fixnum 3) (return-single)
+                                  step
+                                  (push-function) (argument-ref 0) (push-fixnum 1) (fixnum-sub) (tail-call 1)))))
+  (check "tail calls alternating between native code and bytecode do not grow the host stack"
+         (= 4 (run-with-natives '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil bytecode)
+                                  (global-ref 1) (push-function) (push-fixnum 400000) (call 2) (halt)
+                                  ;; The bytecode half: calls the native half with itself
+                                  ;; and its count less one, in tail position.
+                                  bytecode
+                                  (global-ref 1) (push-function) (argument-ref 0) (push-fixnum 1) (fixnum-sub)
+                                  (tail-call 2))
+                                ;; The native half: returns 4 at 0, and otherwise calls
+                                ;; its first argument with itself and the count, in
+                                ;; tail position.
+                                '((argument-ref 1) (push-fixnum 0) (fixnum-eq) (jump-if-nil step)
+                                  (push-fixnum 4) (return-single)
+                                  step
+                                  (argument-ref 0) (argument-ref 1) (tail-call 1)))))
+  (check "a throw in native code reaches a catch frame of bytecode"
+         (= 9 (run-with-natives '((push-t) (catch-open caught) (global-ref 1) (call 0) (frame-close)
+                                  (push-fixnum 1) (halt)
+                                  caught (halt))
+                                '((push-t) (push-fixnum 9) (throw) (push-fixnum 2) (return-single)))))
+  (check "a throw in bytecode reaches a catch frame of native code"
+         (= 11 (run-with-natives '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil thrower)
+                                   (global-ref 1) (push-function) (call 1) (halt)
+                                   thrower (push-t) (push-fixnum 10) (throw) (push-fixnum 2) (return-single))
+                                 '((push-t) (catch-open caught) (argument-ref 0) (push-nil) (call 1) (frame-close)
+                                   (push-fixnum 1) (return-single)
+                                   caught (push-fixnum 1) (fixnum-add) (return-single)))))
+  (check "a trap in native code calls the trap handler, and continues with its value"
+         (= 12 (run-with-natives '((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil handler)
+                                   (push-function) (global-set 0)
+                                   (global-ref 1) (call 0) (halt)
+                                   ;; The handler returns 11, the value of the trapping operation.
+                                   handler (push-fixnum 11) (return-single))
+                                 ;; NIL plus 1 traps; 1 is added to the value of the handler.
+                                 '((push-nil) (push-fixnum 1) (fixnum-add) (push-fixnum 1) (fixnum-add)
+                                   (return-single)))))
+  (check "collections while native code runs keep its values"
+         (= 50 (run-with-natives '((global-ref 1) (push-fixnum 50) (call 1) (halt))
+                                 ;; Conses a list of its count, collecting each time, and
+                                 ;; returns the length of the list.
+                                 '((allocate-locals 2) (push-nil) (local-set 0) (argument-ref 0) (local-set 1)
+                                   loop
+                                   (local-ref 1) (push-fixnum 0) (fixnum-eq) (jump-if-not-nil done)
+                                   (local-ref 1) (local-ref 0) (cons) (local-set 0)
+                                   (collect) (drop)
+                                   (local-ref 1) (push-fixnum 1) (fixnum-sub) (local-set 1)
+                                   (jump loop)
+                                   done
+                                   (push-fixnum 0) (local-set 1)
+                                   count
+                                   (local-ref 0) (push-nil) (eq) (jump-if-not-nil end)
+                                   (local-ref 1) (push-fixnum 1) (fixnum-add) (local-set 1)
+                                   (local-ref 0) (cdr) (local-set 0)
+                                   (jump count)
+                                   end
+                                   (local-ref 1) (return-single))))))
+(register-test 'test-native-calls)
+
+(defun test-native-code-in-images ()
+  "An image keeps native code, which the kernel installs again when it starts
+from the image, and COPY-OCTETS copies a range of octets."
+  (let* ((directory (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory)))
+         (image (host-path (merge-pathnames "native.image" directory))))
+    (ensure-directories-exist directory)
+    (multiple-value-bind (setup data) (native-function '((push-fixnum 33) (return-single)))
+      (check "a program with a native function saves an image"
+             (= 0 (status (append `((global-ref 1) (jump-if-not-nil restarted))
+                                  setup
+                                  `((global-set 1)
+                                    (push-function) (literal-octets path ,(+ (length image) 1)) (save-image)
+                                    (jump-if-nil failed)
+                                    (push-fixnum 0) (halt)
+                                    failed (push-fixnum 1) (halt)
+                                    restarted (global-ref 1) (call 0) (halt))
+                                  data
+                                  `(path (:octets ,image 0)))))))
+    (check "the native code of the image runs when the kernel starts from it"
+           (= 33 (nth-value 2 (uiop:run-program (kernel-command (kernel) image)
+                                                :ignore-error-status t)))))
+  (check "COPY-OCTETS copies a range of octets"
+         (= 100 (status '((literal-octets source 5) (push-fixnum 1)
+                          (literal-octets destination 3) (push-fixnum 0) (push-fixnum 3) (copy-octets)
+                          (push-fixnum 2) (raw-ref8) (halt)
+                          source (:octets "abcde") destination (:octets "xyz"))))))
+(register-test 'test-native-code-in-images)
+
+(defun test-code-objects ()
+  "CODE-OBJECTS finds the code objects without native code."
+  (check "the code objects are found, and stored as elements of the vector"
+         (= 79 (status '((push-fixnum 31) (push-fixnum 11) (push-fixnum 11) (allocate-object)
+                         (dup) (push-fixnum 0) (push-fixnum 10) (object-set) (drop)
+                         (dup) (code-objects) (drop)
+                         ;; The widetag of the first element, a code object.
+                         (push-fixnum 1) (object-ref) (widetag-of) (halt))))))
+(register-test 'test-code-objects)
