@@ -514,16 +514,40 @@
       (host-call "CloseHandle" (load w64 (add w64 (address os-process) (constant w64 8))))
       (return (load w64 (address os-process))))))
 
+;;; The exit code of the process of the handle PROCESS, which has ended; closes
+;;; the handle.
+(routine exit-code ((process w64))
+  :action
+  (seq (if (eq w64 (zext w64 w32 (host-call "GetExitCodeProcess" process (address os-count)))
+               (constant w64 0))
+           (return (call host-error)))
+       (host-call "CloseHandle" process)
+       (return (load w32 (address os-count)))))
+
 ;;; Waits for the process of the handle PROCESS; returns its exit code, and
 ;;; closes the handle.
 (routine os-wait ((process w64))
   :action
   (seq (host-call "WaitForSingleObject" process (constant w64 4294967295))
-       (if (eq w64 (zext w64 w32 (host-call "GetExitCodeProcess" process (address os-count)))
-               (constant w64 0))
-           (return (call host-error)))
-       (host-call "CloseHandle" process)
-       (return (load w32 (address os-count)))))
+       (return (call exit-code process))))
+
+;;; Returns the exit code of the process of the handle PROCESS if it has
+;;; ended, closing the handle, as OS-WAIT does, and otherwise -11 at once,
+;;; as on Linux: WaitForSingleObject with a timeout of 0, which returns
+;;; WAIT_TIMEOUT (258) while the process runs and WAIT_FAILED on an error.
+(routine os-poll ((process w64))
+  :action
+  (let ((wait (zext w64 w32 (host-call "WaitForSingleObject" process (constant w64 0)))))
+    (if (eq w64 wait (constant w64 258)) (return (constant w64 -11)))
+    (if (eq w64 wait (constant w64 4294967295)) (return (call host-error)))
+    (return (call exit-code process))))
+
+;;; Ends the process of the handle PROCESS. Windows has no signals: the process
+;;; is ended by TerminateProcess with the exit code 128 plus SIGNAL, which is
+;;; the status that Linux reports for a process ended by that signal.
+(routine os-kill ((process w64) (signal w64))
+  :action
+  (return (call bool-result (host-call "TerminateProcess" process (add w64 (constant w64 128) signal)))))
 
 ;;; Sockets: IPv4. ADDRESS is the address of four octets. The handle of a
 ;;; socket is its descriptor minus one.

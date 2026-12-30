@@ -416,9 +416,12 @@ output and exit status."
 (register-test 'test-images)
 
 
-(defun spawn-program ()
-  "A program that runs a shell, which exits with 5, and halts with the status
-of the shell: /bin/sh -c \"exit 5\" on Linux, cmd.exe /c \"exit 5\" on Windows."
+(defun spawn-program (&optional (command "exit 5")
+                                (then '((wait-process) (halt))))
+  "A program that runs a shell with the command COMMAND, by default one that
+exits with 5, and then the instructions THEN, with the identifier of the
+process on the stack, by default to halt with the status of the shell: /bin/sh
+-c COMMAND on Linux, cmd.exe /c COMMAND on Windows."
   (let ((shell (if (windows-p) "C:\\windows\\system32\\cmd.exe" "/bin/sh"))
         (option (if (windows-p) "/c" "-c")))
     `(;; The arguments: a simple vector of three paths.
@@ -426,13 +429,24 @@ of the shell: /bin/sh -c \"exit 5\" on Linux, cmd.exe /c \"exit 5\" on Windows."
       (global-ref 1) (push-fixnum 0) (push-fixnum 3) (object-set) (drop)
       (global-ref 1) (push-fixnum 1) (literal-octets sh ,(+ (length shell) 1)) (object-set) (drop)
       (global-ref 1) (push-fixnum 2) (literal-octets c 3) (object-set) (drop)
-      (global-ref 1) (push-fixnum 3) (literal-octets exit 7) (object-set) (drop)
+      (global-ref 1) (push-fixnum 3) (literal-octets exit ,(+ (length command) 1)) (object-set) (drop)
       (push-fixnum 31) (push-fixnum 1) (push-fixnum 1) (allocate-object) (global-set 2)
       (global-ref 2) (push-fixnum 0) (push-fixnum 0) (object-set) (drop)
       (literal-octets sh ,(+ (length shell) 1)) (global-ref 1) (global-ref 2)
       (push-fixnum -1) (push-fixnum -1) (push-fixnum -1) (spawn)
-      (wait-process) (halt)
-      sh (:octets ,shell 0) c (:octets ,option 0) exit (:octets "exit 5" 0))))
+      ,@then
+      sh (:octets ,shell 0) c (:octets ,option 0) exit (:octets ,command 0))))
+
+(defun kill-program ()
+  "A program that runs a shell that waits for five seconds, polls it, kills it
+with the signal 9, and waits for it; it halts with the result of the poll plus
+11, that of the kill, and the exit status, which are 0, 0 and 137 when the
+poll finds the shell running and the signal ends it."
+  (spawn-program (if (windows-p) "ping -n 6 127.0.0.1 > NUL" "sleep 5")
+                 '((global-set 3)
+                   (global-ref 3) (poll-process) (push-fixnum 11) (fixnum-add) (global-set 4)
+                   (global-ref 3) (push-fixnum 9) (kill-process) (global-ref 4) (fixnum-add) (global-set 4)
+                   (global-ref 3) (wait-process) (global-ref 4) (fixnum-add) (halt))))
 
 (defun test-system-interface ()
   "The instructions of the system interface, through the layer of the operating
@@ -459,6 +473,8 @@ system of the tests."
          (= (if (windows-p) 1 0) (status '((host-system) (halt)))))
   (check "a spawned shell exits with 5, and the parent waits for it"
          (= 5 (status (spawn-program))))
+  (check "a running process is polled without waiting, killed by the signal 9, and exits with 137"
+         (= 137 (status (kill-program))))
   (check "the name server of the host is read on Windows, and is absent on Linux"
          (let ((status (status '((push-fixnum 0) (literal-octets buffer 32) (name-server) (halt)
                                   buffer (:octets "                               " 0)))))
