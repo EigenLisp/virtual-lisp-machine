@@ -9,7 +9,7 @@ generation of its kernel by the EigenLisp Metamachine."
   :author "Claude (Anthropic)"
   :maintainer "\"the Phoeron\" Colin J.E. Lupton <thephoeron@protonmail.com>"
   :license "MIT"
-  :version "0.8.2"
+  :version "0.9.0"
   :depends-on ("eigl-metamachine")
   :serial t
   :components ((:module "src"

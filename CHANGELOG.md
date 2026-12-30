@@ -2,6 +2,15 @@
 
 The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), by the rule of the [plan](https://github.com/EigenLisp/design-specification/blob/main/plan/02-decisions.md), decision 2.4, item 7: each merged pull request that changes the VLM gives it a new version. The versions up to 0.8.2 were assigned on 2026-12-29 by that rule, and may differ from those that `eigl-vlm.asd` stated at the time. Pull request #6, a comment only, gave no version.
 
+## [0.9.0] - 2026-12-30
+
+[#15](https://github.com/EigenLisp/virtual-lisp-machine/pull/15)
+
+### Added
+
+- The instruction `poll-process` (#xBC), which gives the exit status of a process that has ended, as `wait-process` does, and otherwise -11 at once, without waiting: `wait4` with `WNOHANG` on Linux, `WaitForSingleObject` with a timeout of 0 on Windows.
+- The instruction `kill-process` (#xBD), which sends a signal to a process: `kill` on Linux; on Windows, which has no signals, `TerminateProcess` with the exit code 128 plus the signal number, the status that Linux reports for a process ended by that signal.
+
 ## [0.8.2] - 2026-12-29
 
 [#12](https://github.com/EigenLisp/virtual-lisp-machine/pull/12)
@@ -96,6 +105,7 @@ The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](h
 
 - The VLM of the proof-of-concept pass: its description, from which the Metamachine generates the kernel for x86-64 Linux.
 
+[0.9.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/15
 [0.8.2]: https://github.com/EigenLisp/virtual-lisp-machine/pull/12
 [0.8.1]: https://github.com/EigenLisp/virtual-lisp-machine/pull/11
 [0.8.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/10

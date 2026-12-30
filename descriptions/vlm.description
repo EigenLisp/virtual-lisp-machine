@@ -2367,6 +2367,22 @@
   :image ((opcode #xa9))
   :action (call push-result (call os-wait (sar w64 (pop stack) (constant w64 1)))))
 
+;;; Pops the identifier of a process; pushes its exit status if it has ended,
+;;; as WAIT-PROCESS does, and otherwise -11 at once, without waiting.
+(rule poll-process ()
+  :image ((opcode #xbc))
+  :action (call push-result (call os-poll (sar w64 (pop stack) (constant w64 1)))))
+
+;;; Pops a signal number and the identifier of a process; sends the signal to
+;;; the process, or, on Windows, which has no signals, ends it with the exit
+;;; code 128 plus the signal number. Pushes 0, or the negated code of the
+;;; error.
+(rule kill-process ()
+  :image ((opcode #xbd))
+  :action (let ((signal (sar w64 (pop stack) (constant w64 1)))
+                (process (sar w64 (pop stack) (constant w64 1))))
+            (call push-result (call os-kill process signal))))
+
 ;;; Sockets: an address is a vector of four octets.
 
 (rule socket-connect ()

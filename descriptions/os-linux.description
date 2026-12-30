@@ -201,17 +201,38 @@
     (system-call 60 (constant w64 127))
     (return (constant w64 0))))
 
-;;; Waits for the process PID; returns its exit status, or 128 plus the
-;;; number of the signal that ended it.
+;;; The exit status of a process from the status word WORD that wait4
+;;; stores: its exit code, or 128 plus the number of the signal that ended it.
+(routine exit-status ((word w64))
+  :action
+  (seq (if (eq w64 (and w64 word (constant w64 127)) (constant w64 0))
+           (return (and w64 (shr w64 word (constant w64 8)) (constant w64 255))))
+       (return (add w64 (constant w64 128) (and w64 word (constant w64 127))))))
+
+;;; Waits for the process PID; returns its exit status, as EXIT-STATUS gives
+;;; it.
 (routine os-wait ((pid w64))
   :action
   (let ((status (address os-scratch)))
     (let ((result (system-call 61 pid status (constant w64 0) (constant w64 0))))
       (if (lt-s w64 result (constant w64 0)) (return result))
-      (let ((word (load w32 status)))
-        (if (eq w64 (and w64 word (constant w64 127)) (constant w64 0))
-            (return (and w64 (shr w64 word (constant w64 8)) (constant w64 255))))
-        (return (add w64 (constant w64 128) (and w64 word (constant w64 127))))))))
+      (return (call exit-status (load w32 status))))))
+
+;;; Returns the exit status of the process PID if it has ended, as OS-WAIT
+;;; does, and otherwise -11 (EAGAIN negated) at once, without waiting: wait4
+;;; with WNOHANG.
+(routine os-poll ((pid w64))
+  :action
+  (let ((status (address os-scratch)))
+    (let ((result (system-call 61 pid status (constant w64 1) (constant w64 0))))
+      (if (lt-s w64 result (constant w64 0)) (return result))
+      (if (eq w64 result (constant w64 0)) (return (constant w64 -11)))
+      (return (call exit-status (load w32 status))))))
+
+;;; Sends the signal SIGNAL to the process PID: kill.
+(routine os-kill ((pid w64) (signal w64))
+  :action
+  (return (system-call 62 pid signal)))
 
 ;;; Sockets: IPv4. ADDRESS is the address of four octets.
 
