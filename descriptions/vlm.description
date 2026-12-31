@@ -69,9 +69,11 @@
 ;;; during a collection, +16 the cap, or 0 when there is none, +24 size of the
 ;;; space into which the next collection copies.
 (data heap-sizes :reserve 32)
-;;; RUNTIME-OPTIONS: +0 the number of arguments that are runtime options.
-(data runtime-options :reserve 8)
+;;; RUNTIME-OPTIONS: +0 the number of arguments that are runtime options; +8
+;;; 1 when every allocation collects (--collect-every-allocation), else 0.
+(data runtime-options :reserve 16)
 (data dynamic-space-option :bytes "--dynamic-space-size")
+(data collect-option :bytes "--collect-every-allocation")
 (data object-stack :reserve 268435456)
 (data binding-stack :reserve 1048576)
 (data globals :reserve 32768)
@@ -256,7 +258,12 @@
                    (call collect-garbage)
                    (if (lt-u w64 (load w64 (add w64 state (constant w64 8)))
                              (add w64 (load w64 state) rounded))
-                       (call fatal (constant w64 9)))))))
+                       (call fatal (constant w64 9)))))
+             ;; Under --collect-every-allocation, the limit ends at this
+             ;; allocation, so that the next one collects; the test is only on
+             ;; this path, after a collection.
+             (if (ne w64 (load w64 (add w64 (address runtime-options) (constant w64 8))) (constant w64 0))
+                 (store w64 (add w64 state (constant w64 8)) (add w64 (load w64 state) rounded)))))
     (let ((base (load w64 state))
           (pointer (load w64 state)))
       (store w64 state (add w64 base rounded))
@@ -303,6 +310,9 @@
     (store w64 (address heap-sizes) size)
     (store w64 (add w64 (address heap-sizes) (constant w64 8)) (constant w64 0))
     (store w64 (add w64 (address heap-sizes) (constant w64 24)) size)
+    ;; Under --collect-every-allocation, the first allocation collects.
+    (if (ne w64 (load w64 (add w64 (address runtime-options) (constant w64 8))) (constant w64 0))
+        (store w64 (add w64 state (constant w64 8)) base))
     (return base)))
 
 ;;; The size at which the dynamic space starts with LENGTH octets of objects:
@@ -339,25 +349,32 @@
         (count (call os-argument-count)))
     (loop (if (le-u w64 count index) (exit))
           (let ((length (call os-argument index (address image-path) (constant w64 4095))))
-            (if (eq w64 (call is-dynamic-space-option length) (constant w64 0)) (exit))
-            (if (le-u w64 count (add w64 index (constant w64 1))) (call fatal (constant w64 18)))
-            (set length (call os-argument (add w64 index (constant w64 1))
-                              (address image-path) (constant w64 4095)))
-            (if (lt-u w64 (constant w64 4095) length) (call fatal (constant w64 18)))
-            (store w64 (add w64 (address heap-sizes) (constant w64 16))
-                   (call parse-size (address image-path) length))
-            (set index (add w64 index (constant w64 2)))))
+            (if (ne w64 (call is-option length (address collect-option) (constant w64 26))
+                    (constant w64 0))
+                (seq (store w64 (add w64 (address runtime-options) (constant w64 8)) (constant w64 1))
+                     (set index (add w64 index (constant w64 1))))
+                (seq (if (eq w64 (call is-option length (address dynamic-space-option) (constant w64 20))
+                             (constant w64 0))
+                         (exit))
+                     (if (le-u w64 count (add w64 index (constant w64 1))) (call fatal (constant w64 18)))
+                     (set length (call os-argument (add w64 index (constant w64 1))
+                                       (address image-path) (constant w64 4095)))
+                     (if (lt-u w64 (constant w64 4095) length) (call fatal (constant w64 18)))
+                     (store w64 (add w64 (address heap-sizes) (constant w64 16))
+                            (call parse-size (address image-path) length))
+                     (set index (add w64 index (constant w64 2)))))))
     (store w64 (address runtime-options) (sub w64 index (constant w64 1)))
     (return (constant w64 0))))
 
-;;; 1 when the LENGTH octets of IMAGE-PATH are --dynamic-space-size, else 0.
-(routine is-dynamic-space-option ((length w64))
+;;; 1 when the LENGTH octets of IMAGE-PATH are the OPTION-LENGTH octets at
+;;; OPTION, the name of an option, else 0.
+(routine is-option ((length w64) (option w64) (option-length w64))
   :action
   (let ((index (constant w64 0)))
-    (if (ne w64 length (constant w64 20)) (return (constant w64 0)))
+    (if (ne w64 length option-length) (return (constant w64 0)))
     (loop (if (eq w64 index length) (exit))
           (if (ne w64 (load w8 (add w64 (address image-path) index))
-                  (load w8 (add w64 (address dynamic-space-option) index)))
+                  (load w8 (add w64 option index)))
               (return (constant w64 0)))
           (set index (add w64 index (constant w64 1))))
     (return (constant w64 1))))
