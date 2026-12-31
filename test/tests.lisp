@@ -168,6 +168,10 @@ runtime options are hidden from the program (VLM draft 0, 4.2)."
   (check "an invalid size is fatal (exit 70)"
          (= 70 (nth-value 2 (run-with-options '((push-fixnum 0) (halt))
                                               '("--dynamic-space-size" "12KiB")))))
+  (check "a selector of heap-size other than 0 and 1 traps with code 19 (fatal without a handler)"
+         (search (format nil "unhandled trap 19~%") (nth-value 1 (run '((push-fixnum 2) (heap-size) (halt))))))
+  (check "a selector of heap-size that is not a fixnum traps with code 1 (fatal without a handler)"
+         (search (format nil "unhandled trap 1~%") (nth-value 1 (run '((push-nil) (heap-size) (halt))))))
   (check "the cap is reported, and the runtime options are not arguments of the program"
          (= 3 (nth-value 2 (run-with-options '((push-fixnum 1) (heap-size) (push-fixnum -26) (fixnum-shift)
                                                (process-argument-count) (fixnum-add) (halt))

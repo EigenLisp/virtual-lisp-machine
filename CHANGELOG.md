@@ -8,7 +8,7 @@ The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](h
 
 ### Changed
 
-- The instruction `heap-size` pops a selector, 0 or 1, and pushes one value, the size of the current space or the cap, in place of pushing both, so that EigenLisp Core can call it as a primitive of one result. Programs that used it as of 0.10.0 must push the selector.
+- The instruction `heap-size` pops a selector, 0 or 1, and pushes one value, the size of the current space or the cap, in place of pushing both, so that EigenLisp Core can call it as a primitive of one result. Programs that used it as of 0.10.0 must push the selector. A selector that is not a fixnum traps with code 1, and a fixnum other than 0 and 1 with the new trap code 19, an operand out of range; the problem was reported in a review of this pull request.
 
 ## [0.10.0] - 2026-12-31
 
