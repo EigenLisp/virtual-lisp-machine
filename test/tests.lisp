@@ -128,6 +128,52 @@ on the drive Z:, which is the root of the file system."
                          (local-ref 1) (halt))))))
 (register-test 'test-collection)
 
+(defun run-with-options (program options)
+  "Assemble and run PROGRAM on the kernel with the runtime OPTIONS, a list of
+strings. Return its output, error output and exit status."
+  (uiop:with-temporary-file (:stream stream :pathname pathname :element-type '(unsigned-byte 8))
+    (write-sequence (assemble-program program) stream)
+    (finish-output stream)
+    (uiop:run-program (apply #'kernel-command (kernel) options)
+                      :input pathname :output :string :error-output :string
+                      :ignore-error-status t)))
+
+(defparameter +large-live-set+
+  '((push-nil) (global-set 1)
+    (push-fixnum 200) (global-set 2)
+    more
+    ;; An object of one mebibyte: a header and 131071 raw words.
+    (push-fixnum 127) (push-fixnum 0) (push-fixnum 131071) (allocate-object)
+    (global-ref 1) (cons) (global-set 1)
+    (global-ref 2) (push-fixnum 1) (fixnum-sub) (dup) (global-set 2)
+    (push-fixnum 0) (fixnum-eq) (jump-if-nil more)
+    ;; The size of the current space, in units of 64 MiB.
+    (heap-size) (drop) (push-fixnum -26) (fixnum-shift) (halt))
+  "A program that keeps 200 MiB of objects alive, and exits with the size of
+the dynamic space in units of 64 MiB.")
+
+(defun test-dynamic-space ()
+  "The dynamic space grows past its starting size up to the cap, and the
+runtime options are hidden from the program (VLM draft 0, 4.2)."
+  (check "200 MiB of live objects grow the dynamic space to 256 MiB or more"
+         (<= 4 (status +large-live-set+)))
+  (check "with a cap of 512 MiB, the space grows to 256 or 512 MiB"
+         (member (nth-value 2 (run-with-options +large-live-set+ '("--dynamic-space-size" "512")))
+                 '(4 8)))
+  (check "with a cap of 128 MiB, the heap is exhausted (exit 70)"
+         (= 70 (nth-value 2 (run-with-options +large-live-set+ '("--dynamic-space-size" "128MiB")))))
+  (check "a cap in GiB is read"
+         (= 1 (nth-value 2 (run-with-options '((process-argument-count) (halt))
+                                             '("--dynamic-space-size" "1GiB")))))
+  (check "an invalid size is fatal (exit 70)"
+         (= 70 (nth-value 2 (run-with-options '((push-fixnum 0) (halt))
+                                              '("--dynamic-space-size" "12KiB")))))
+  (check "the cap is reported, and the runtime options are not arguments of the program"
+         (= 3 (nth-value 2 (run-with-options '((heap-size) (push-fixnum -26) (fixnum-shift)
+                                               (process-argument-count) (fixnum-add) (halt))
+                                             '("--dynamic-space-size" "128"))))))
+(register-test 'test-dynamic-space)
+
 (defun forwarding-program (&rest body)
   "A program that makes instance A, global 1, of two slots with 5 in its slot
 0, and instance B, global 2, of three slots with 7 in its slot 0; makes A

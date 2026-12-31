@@ -64,8 +64,14 @@
 
 ;;; Static data and areas
 
-(data from-space :reserve 67108864)
-(data to-space :reserve 67108864)
+;;; The semispaces of the dynamic space are memory of the host (VLM draft 0,
+;;; 4.2). HEAP-SIZES: +0 size of the current space, +8 size of the old space
+;;; during a collection, +16 the cap, or 0 when there is none, +24 size of the
+;;; space into which the next collection copies.
+(data heap-sizes :reserve 32)
+;;; RUNTIME-OPTIONS: +0 the number of arguments that are runtime options.
+(data runtime-options :reserve 8)
+(data dynamic-space-option :bytes "--dynamic-space-size")
 (data object-stack :reserve 268435456)
 (data binding-stack :reserve 1048576)
 (data globals :reserve 32768)
@@ -106,12 +112,6 @@
 (routine start ()
   :action
   (seq
-   ;; Heap: the current space is FROM-SPACE.
-   (store w64 (address heap-state) (address from-space))
-   (store w64 (add w64 (address heap-state) (constant w64 8))
-          (add w64 (address from-space) (constant w64 67108864)))
-   (store w64 (add w64 (address heap-state) (constant w64 16)) (address from-space))
-   (store w64 (add w64 (address heap-state) (constant w64 24)) (address to-space))
    (store w64 (add w64 (address heap-state) (constant w64 40)) (address binding-stack))
    ;; NIL and T: symbols whose slots are NIL, except the value of T.
    (call initialize-symbol (address nil-object))
@@ -131,9 +131,10 @@
    (set stack (add w64 (address object-stack) (constant w64 268435456)))
    (set frame stack)
    (set function (constant w64 0))
-   ;; With an argument, the kernel starts from the image it names; without,
-   ;; from its program.
+   ;; With an argument after the runtime options, the kernel starts from the
+   ;; image it names; without, from its program.
    (call os-initialize (entry-stack))
+   (call read-runtime-options)
    ;; The code space, reserved after the data of the kernel, so that native code
    ;; reaches the kernel with displacements of 32 bits where the host allows.
    (let ((base (call os-reserve-code
@@ -146,12 +147,14 @@
               (store w64 (add w64 (address code-space) (constant w64 8))
                      (add w64 base (constant w64 67108864)))
               (store w64 (add w64 (address code-space) (constant w64 16)) base))))
-   (if (lt-u w64 (constant w64 1) (call os-argument-count))
-       (let ((length (call os-argument (constant w64 1) (address image-path) (constant w64 4095))))
-         (if (lt-u w64 (constant w64 4095) length) (call fatal (constant w64 15)))
-         (store w8 (add w64 (address image-path) length) (constant w64 0))
-         (call load-image (address image-path)))
-       (call load-program))
+   (let ((index (add w64 (load w64 (address runtime-options)) (constant w64 1))))
+     (if (lt-u w64 index (call os-argument-count))
+         (let ((length (call os-argument index (address image-path) (constant w64 4095))))
+           (if (lt-u w64 (constant w64 4095) length) (call fatal (constant w64 15)))
+           (store w8 (add w64 (address image-path) length) (constant w64 0))
+           (call load-image (address image-path)))
+         (seq (call initialize-heap (call starting-size (constant w64 0)))
+              (call load-program))))
    (call enter-function (constant w64 0) (constant w64 0))
    (dispatch)))
 
@@ -179,16 +182,23 @@
 ;;; without a seed (length zero) reads the program from standard input.
 (routine load-program ()
   :action
-  (let ((buffer (address to-space))
+  (let ((buffer (constant w64 0))
         (length (load w64 (address seed))))
     (if (ne w64 length (constant w64 0))
         (set buffer (add w64 (address seed) (constant w64 8)))
-        (loop (let ((count (call os-read (constant w64 0) (add w64 buffer length)
-                                        (constant w64 65536))))
-                (if (le-s w64 count (constant w64 0)) (exit))
-                (set length (add w64 length count)))))
+        ;; A program read from standard input goes to a buffer of 64 MiB from
+        ;; the host, returned once the program is copied into the heap.
+        (seq (set buffer (call os-map-memory (constant w64 67108864)))
+             (if (eq w64 buffer (constant w64 0)) (call fatal (constant w64 9)))
+             (loop (if (lt-u w64 (constant w64 67043328) length) (call fatal (constant w64 15)))
+                   (let ((count (call os-read (constant w64 0) (add w64 buffer length)
+                                          (constant w64 65536))))
+                     (if (le-s w64 count (constant w64 0)) (exit))
+                     (set length (add w64 length count))))))
     ;; The code object is kept on the stack while the function is allocated.
     (push stack (call make-code-from length buffer))
+    (if (eq w64 (load w64 (address seed)) (constant w64 0))
+        (call os-unmap-memory buffer (constant w64 67108864)))
     (let ((closure (call allocate (constant w64 24))))
         (store w64 closure (constant w64 8589935199))
         (store w64 (add w64 closure (constant w64 8)) (pop stack))
@@ -228,9 +238,25 @@
     (if (lt-u w64 (load w64 (add w64 state (constant w64 8)))
               (add w64 (load w64 state) rounded))
         (seq (call collect-garbage)
+             ;; When the request still does not fit, collect again at once into
+             ;; a space twice the size of what the request needs, within the cap.
              (if (lt-u w64 (load w64 (add w64 state (constant w64 8)))
                        (add w64 (load w64 state) rounded))
-                 (call fatal (constant w64 9)))))
+                 (let ((needed (add w64 (sub w64 (load w64 state)
+                                             (load w64 (add w64 state (constant w64 16))))
+                                    rounded))
+                       (size (load w64 (address heap-sizes)))
+                       (cap (load w64 (add w64 (address heap-sizes) (constant w64 16)))))
+                   (loop (if (le-u w64 (shl w64 needed (constant w64 1)) size) (exit))
+                         (set size (shl w64 size (constant w64 1))))
+                   (if (and w64 (ne w64 cap (constant w64 0)) (lt-u w64 cap size))
+                       (seq (if (lt-u w64 cap needed) (call fatal (constant w64 9)))
+                            (set size cap)))
+                   (store w64 (add w64 (address heap-sizes) (constant w64 24)) size)
+                   (call collect-garbage)
+                   (if (lt-u w64 (load w64 (add w64 state (constant w64 8)))
+                             (add w64 (load w64 state) rounded))
+                       (call fatal (constant w64 9)))))))
     (let ((base (load w64 state))
           (pointer (load w64 state)))
       (store w64 state (add w64 base rounded))
@@ -260,6 +286,111 @@
     (call os-write (constant w64 2) pointer (sub w64 end pointer))
     (return (constant w64 0))))
 
+;;; The dynamic space (VLM draft 0, 4.2)
+
+;;; Makes a space of SIZE octets from the host the current space, empty, and
+;;; the size of the next collection's space; the heap is exhausted (trap code
+;;; 9) when the host refuses it.
+(routine initialize-heap ((size w64))
+  :action
+  (let ((base (call os-map-memory size))
+        (state (address heap-state)))
+    (if (eq w64 base (constant w64 0)) (call fatal (constant w64 9)))
+    (store w64 state base)
+    (store w64 (add w64 state (constant w64 8)) (add w64 base size))
+    (store w64 (add w64 state (constant w64 16)) base)
+    (store w64 (add w64 state (constant w64 24)) (constant w64 0))
+    (store w64 (address heap-sizes) size)
+    (store w64 (add w64 (address heap-sizes) (constant w64 8)) (constant w64 0))
+    (store w64 (add w64 (address heap-sizes) (constant w64 24)) size)
+    (return base)))
+
+;;; The size at which the dynamic space starts with LENGTH octets of objects:
+;;; 64 MiB, or the smallest size of the form 64 MiB times a power of two of
+;;; which they fill at most half, within the cap.
+(routine starting-size ((length w64))
+  :action
+  (let ((size (constant w64 67108864))
+        (cap (load w64 (add w64 (address heap-sizes) (constant w64 16)))))
+    (loop (if (le-u w64 (shl w64 length (constant w64 1)) size) (exit))
+          (set size (shl w64 size (constant w64 1))))
+    (if (and w64 (ne w64 cap (constant w64 0)) (lt-u w64 cap size))
+        (seq (if (lt-u w64 cap length) (call fatal (constant w64 9)))
+             (set size cap)))
+    (return size)))
+
+;;; Twice SIZE, or the cap when that is smaller.
+(routine grown-size ((size w64))
+  :action
+  (let ((cap (load w64 (add w64 (address heap-sizes) (constant w64 16))))
+        (grown (shl w64 size (constant w64 1))))
+    (if (and w64 (ne w64 cap (constant w64 0)) (lt-u w64 cap grown))
+        (return cap))
+    (return grown)))
+
+;;; Runtime options (VLM draft 0, 4.2, item 6)
+
+;;; Reads the runtime options, which precede the name of the image, into
+;;; HEAP-SIZES and RUNTIME-OPTIONS. An option that the kernel does not know
+;;; ends them; one whose value is missing or invalid is fatal (trap code 18).
+(routine read-runtime-options ()
+  :action
+  (let ((index (constant w64 1))
+        (count (call os-argument-count)))
+    (loop (if (le-u w64 count index) (exit))
+          (let ((length (call os-argument index (address image-path) (constant w64 4095))))
+            (if (eq w64 (call is-dynamic-space-option length) (constant w64 0)) (exit))
+            (if (le-u w64 count (add w64 index (constant w64 1))) (call fatal (constant w64 18)))
+            (set length (call os-argument (add w64 index (constant w64 1))
+                              (address image-path) (constant w64 4095)))
+            (if (lt-u w64 (constant w64 4095) length) (call fatal (constant w64 18)))
+            (store w64 (add w64 (address heap-sizes) (constant w64 16))
+                   (call parse-size (address image-path) length))
+            (set index (add w64 index (constant w64 2)))))
+    (store w64 (address runtime-options) (sub w64 index (constant w64 1)))
+    (return (constant w64 0))))
+
+;;; 1 when the LENGTH octets of IMAGE-PATH are --dynamic-space-size, else 0.
+(routine is-dynamic-space-option ((length w64))
+  :action
+  (let ((index (constant w64 0)))
+    (if (ne w64 length (constant w64 20)) (return (constant w64 0)))
+    (loop (if (eq w64 index length) (exit))
+          (if (ne w64 (load w8 (add w64 (address image-path) index))
+                  (load w8 (add w64 (address dynamic-space-option) index)))
+              (return (constant w64 0)))
+          (set index (add w64 index (constant w64 1))))
+    (return (constant w64 1))))
+
+;;; The size in octets written in the LENGTH octets at TEXT: a decimal number
+;;; of mebibytes, or a decimal number followed by MiB or GiB. Anything else, a
+;;; size of zero, or a size of 2^44 octets or more, is fatal (trap code 18).
+(routine parse-size ((text w64) (length w64))
+  :action
+  (let ((index (constant w64 0))
+        (number (constant w64 0))
+        (shift (constant w64 20)))
+    (loop (if (eq w64 index length) (exit))
+          (let ((octet (load w8 (add w64 text index))))
+            (if (or w64 (lt-u w64 octet (constant w64 48)) (lt-u w64 (constant w64 57) octet)) (exit))
+            (if (lt-u w64 (constant w64 17592186044416) number) (call fatal (constant w64 18)))
+            (set number (add w64 (mul w64 number (constant w64 10)) (sub w64 octet (constant w64 48))))
+            (set index (add w64 index (constant w64 1)))))
+    (if (eq w64 index (constant w64 0)) (call fatal (constant w64 18)))
+    (if (ne w64 index length)
+        (seq (if (ne w64 (add w64 index (constant w64 3)) length) (call fatal (constant w64 18)))
+             ;; The suffix: M or G, then iB.
+             (let ((unit (load w8 (add w64 text index))))
+               (if (eq w64 unit (constant w64 71))
+                   (set shift (constant w64 30))
+                   (if (ne w64 unit (constant w64 77)) (call fatal (constant w64 18)))))
+             (if (or w64 (ne w64 (load w8 (add w64 text (add w64 index (constant w64 1)))) (constant w64 105))
+                     (ne w64 (load w8 (add w64 text (add w64 index (constant w64 2)))) (constant w64 66)))
+                 (call fatal (constant w64 18)))))
+    (if (eq w64 number (constant w64 0)) (call fatal (constant w64 18)))
+    (if (lt-u w64 (shr w64 (constant w64 17592186044415) shift) number) (call fatal (constant w64 18)))
+    (return (shl w64 number shift))))
+
 ;;; Garbage collection: a copying collector (Cheney). The roots are the object
 ;;; stack, the binding stack, the globals, the values in use, the
 ;;; slots of NIL and T, and the calling function. The program counter is
@@ -273,13 +404,23 @@
     (if (ne w64 function (constant w64 0))
         (store w64 (add w64 state (constant w64 56))
                (sub w64 pc (call code-bytes function))))
-    ;; The other space becomes the space allocated into.
-    (let ((new (load w64 (add w64 state (constant w64 24)))))
-      (store w64 (add w64 state (constant w64 24)) (load w64 (add w64 state (constant w64 16))))
-      (store w64 (add w64 state (constant w64 16)) new)
-      (store w64 state new)
-      (store w64 (add w64 state (constant w64 32)) new)
-      (store w64 (add w64 state (constant w64 8)) (add w64 new (constant w64 67108864))))
+    ;; A new space from the host becomes the space allocated into: of the size
+    ;; chosen for the next collection, or, when the host refuses that, of the
+    ;; size of the current space. The current space becomes the old space.
+    (let ((sizes (address heap-sizes)))
+      (let ((size (load w64 (add w64 sizes (constant w64 24)))))
+        (let ((new (call os-map-memory size)))
+          (if (eq w64 new (constant w64 0))
+              (seq (set size (load w64 sizes))
+                   (set new (call os-map-memory size))))
+          (if (eq w64 new (constant w64 0)) (call fatal (constant w64 9)))
+          (store w64 (add w64 state (constant w64 24)) (load w64 (add w64 state (constant w64 16))))
+          (store w64 (add w64 sizes (constant w64 8)) (load w64 sizes))
+          (store w64 (add w64 state (constant w64 16)) new)
+          (store w64 state new)
+          (store w64 (add w64 state (constant w64 32)) new)
+          (store w64 (add w64 state (constant w64 8)) (add w64 new size))
+          (store w64 sizes size))))
     ;; Roots.
     (call forward-range stack (add w64 (address object-stack) (constant w64 268435456)))
     (call forward-range (address binding-stack) (load w64 (add w64 state (constant w64 40))))
@@ -311,6 +452,19 @@
                               (add w64 scan (constant w64 16))))))))
     (call update-weak-pointers)
     (call sweep-code-space)
+    ;; The old space is returned to the host. When the objects that survived
+    ;; fill more than half of the space, the next collection copies into a
+    ;; space twice the size, within the cap.
+    (let ((sizes (address heap-sizes)))
+      (call os-unmap-memory (load w64 (add w64 state (constant w64 24)))
+            (load w64 (add w64 sizes (constant w64 8))))
+      (store w64 (add w64 state (constant w64 24)) (constant w64 0))
+      (store w64 (add w64 sizes (constant w64 8)) (constant w64 0))
+      (let ((size (load w64 sizes))
+            (live (sub w64 (load w64 state) (load w64 (add w64 state (constant w64 16))))))
+        (store w64 (add w64 sizes (constant w64 24)) size)
+        (if (lt-u w64 size (shl w64 live (constant w64 1)))
+            (store w64 (add w64 sizes (constant w64 24)) (call grown-size size)))))
     (set function (load w64 (add w64 state (constant w64 48))))
     (if (ne w64 function (constant w64 0))
         (set pc (add w64 (call code-bytes function)
@@ -364,7 +518,8 @@
     (let ((base (and w64 value (not w64 (constant w64 15))))
           (other (load w64 (add w64 state (constant w64 24)))))
       (if (or w64 (lt-u w64 base other)
-              (le-u w64 (add w64 other (constant w64 67108864)) base))
+              (le-u w64 (add w64 other (load w64 (add w64 (address heap-sizes) (constant w64 8))))
+                    base))
           (return value))
       (let ((first (load w64 base)))
         (if (eq w64 tag (constant w64 3))
@@ -415,7 +570,8 @@
     (let ((base (and w64 value (not w64 (constant w64 15))))
           (other (load w64 (add w64 state (constant w64 24)))))
       (if (or w64 (lt-u w64 base other)
-              (le-u w64 (add w64 other (constant w64 67108864)) base))
+              (le-u w64 (add w64 other (load w64 (add w64 (address heap-sizes) (constant w64 8))))
+                    base))
           (return value))
       (let ((first (load w64 base)))
         (if (eq w64 tag (constant w64 3))
@@ -2120,7 +2276,8 @@
           (base (and w64 word (not w64 (constant w64 15)))))
       (if (and w64 (le-u w64 old base)
                (lt-u w64 base (add w64 old (load w64 (add w64 header (constant w64 32))))))
-          (return (add w64 (sub w64 word old) (address from-space))))
+          (return (add w64 (sub w64 word old)
+                       (load w64 (add w64 (address heap-state) (constant w64 16))))))
       (if (eq w64 word (add w64 (load w64 (add w64 header (constant w64 40))) (constant w64 9)))
           (return (add w64 (address nil-object) (constant w64 9))))
       (if (eq w64 word (add w64 (load w64 (add w64 header (constant w64 48))) (constant w64 9)))
@@ -2135,8 +2292,9 @@
           (set address (add w64 address (constant w64 8))))
     (return (constant w64 0))))
 
-;;; Loads the image at PATH, a C string, into FROM-SPACE, and pushes the
-;;; function to call on starting.
+;;; Loads the image at PATH, a C string, into a new dynamic space of the size
+;;; that it starts at with the image, and pushes the function to call on
+;;; starting.
 (routine load-image ((path w64))
   :action
   (let ((header (address image-header))
@@ -2150,9 +2308,9 @@
         (call fatal (constant w64 16)))
     (if (ne w64 (load w64 (add w64 header (constant w64 16))) (load w64 (address image-key)))
         (call fatal (constant w64 16)))
-    (if (lt-u w64 (constant w64 67108864) (load w64 (add w64 header (constant w64 32))))
-        (call fatal (constant w64 16)))
-    (let ((length (load w64 (add w64 header (constant w64 32)))))
+    (let ((length (load w64 (add w64 header (constant w64 32))))
+          (base (constant w64 0)))
+      (set base (call initialize-heap (call starting-size length)))
       (if (ne w64 (call read-all descriptor (add w64 (address nil-object) (constant w64 8))
                         (constant w64 40))
               (constant w64 0))
@@ -2164,18 +2322,18 @@
       (if (ne w64 (call read-all descriptor (address globals) (constant w64 32768))
               (constant w64 0))
           (call fatal (constant w64 16)))
-      (if (ne w64 (call read-all descriptor (address from-space) length) (constant w64 0))
+      (if (ne w64 (call read-all descriptor base length) (constant w64 0))
           (call fatal (constant w64 16)))
       (call os-close descriptor)
-      (store w64 (address heap-state) (add w64 (address from-space) length))
+      (store w64 (address heap-state) (add w64 base length))
       ;; Relocate the roots, then every object of the heap.
       (call relocate-range (add w64 (address nil-object) (constant w64 8))
             (add w64 (address nil-object) (constant w64 48)))
       (call relocate-range (add w64 (address t-object) (constant w64 8))
             (add w64 (address t-object) (constant w64 48)))
       (call relocate-range (address globals) (add w64 (address globals) (constant w64 32768)))
-      (let ((scan (address from-space))
-            (end (add w64 (address from-space) length)))
+      (let ((scan base)
+            (end (add w64 base length)))
         (loop (if (eq w64 scan end) (exit))
               (let ((first (load w64 scan)))
                 (if (eq w64 (and w64 first (constant w64 15)) (constant w64 15))
@@ -2194,7 +2352,7 @@
                     (seq (call relocate-range scan (add w64 scan (constant w64 16)))
                          (set scan (add w64 scan (constant w64 16))))))))
       ;; Native code is installed again, now that every pointer is relocated.
-      (call reinstall-native-code (address from-space) (add w64 (address from-space) length))
+      (call reinstall-native-code base (add w64 base length))
       (push stack (call relocate (load w64 (add w64 header (constant w64 56)))))
       (return (constant w64 0)))))
 
@@ -2317,16 +2475,20 @@
 
 ;;; The environment of the process
 
+;;; Pushes the number of arguments of the process, without its runtime options.
 (rule process-argument-count ()
   :image ((opcode #xa3))
-  :action (call push-result (call os-argument-count)))
+  :action (call push-result (sub w64 (call os-argument-count) (load w64 (address runtime-options)))))
 
 ;;; Pops a vector of octets and an index; copies the argument of the process at
-;;; the index to the vector, as far as it holds, and pushes its length.
+;;; the index, counted without its runtime options, to the vector, as far as it
+;;; holds, and pushes its length.
 (rule process-argument ()
   :image ((opcode #xa4))
   :action (let ((out (pop stack))
                 (index (sar w64 (pop stack) (constant w64 1))))
+            (if (ne w64 index (constant w64 0))
+                (set index (add w64 index (load w64 (address runtime-options)))))
             (call push-result (call os-argument index (call octets-address out) (call octets-length out)))))
 
 (rule environment-count ()
@@ -2445,14 +2607,20 @@
                 (index (sar w64 (pop stack) (constant w64 1))))
             (call push-result (call os-name-server index (call octets-address out) (call octets-length out)))))
 
-;;; Pushes the number of octets of the current space of the heap in use: the
-;;; space, 64 MiB, less what remains between the free pointer and its limit.
+;;; Pushes the number of octets of the current space of the heap in use.
 (rule heap-in-use ()
   :image ((opcode #xb3))
   :action (let ((state (address heap-state)))
-            (push stack (shl w64 (sub w64 (constant w64 67108864)
-                                      (sub w64 (load w64 (add w64 state (constant w64 8))) (load w64 state)))
+            (push stack (shl w64 (sub w64 (load w64 state) (load w64 (add w64 state (constant w64 16))))
                              (constant w64 1)))))
+
+;;; Pushes the size in octets of the current space of the heap, and the cap of
+;;; its size, or 0 when there is none (VLM draft 0, 4.2).
+(rule heap-size ()
+  :image ((opcode #xbe))
+  :action (seq (push stack (shl w64 (load w64 (address heap-sizes)) (constant w64 1)))
+               (push stack (shl w64 (load w64 (add w64 (address heap-sizes) (constant w64 16)))
+                                (constant w64 1)))))
 
 ;;; Pops a symbol and pushes its function, from its slot 2. When the slot holds
 ;;; no function, traps with code 5 and the symbol, so that an undefined function
