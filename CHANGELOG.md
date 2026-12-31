@@ -2,6 +2,14 @@
 
 The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), by the rule of the [plan](https://github.com/EigenLisp/design-specification/blob/main/plan/02-decisions.md), decision 2.4, item 7: each merged pull request that changes the VLM gives it a new version. The versions up to 0.8.2 were assigned on 2026-12-29 by that rule, and may differ from those that `eigl-vlm.asd` stated at the time. Pull request #6, a comment only, gave no version.
 
+## [0.11.0] - 2026-12-31
+
+[#17](https://github.com/EigenLisp/virtual-lisp-machine/pull/17)
+
+### Changed
+
+- The instruction `heap-size` pops a selector, 0 or 1, and pushes one value, the size of the current space or the cap, in place of pushing both, so that EigenLisp Core can call it as a primitive of one result. Programs that used it as of 0.10.0 must push the selector. A selector that is not a fixnum traps with code 1, and a fixnum other than 0 and 1 with the new trap code 19, an operand out of range; the problem was reported in a review of this pull request.
+
 ## [0.10.0] - 2026-12-31
 
 [#16](https://github.com/EigenLisp/virtual-lisp-machine/pull/16)
@@ -122,6 +130,7 @@ The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](h
 
 - The VLM of the proof-of-concept pass: its description, from which the Metamachine generates the kernel for x86-64 Linux.
 
+[0.11.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/17
 [0.10.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/16
 [0.9.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/15
 [0.8.2]: https://github.com/EigenLisp/virtual-lisp-machine/pull/12
