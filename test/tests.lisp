@@ -148,7 +148,7 @@ strings. Return its output, error output and exit status."
     (global-ref 2) (push-fixnum 1) (fixnum-sub) (dup) (global-set 2)
     (push-fixnum 0) (fixnum-eq) (jump-if-nil more)
     ;; The size of the current space, in units of 64 MiB.
-    (heap-size) (drop) (push-fixnum -26) (fixnum-shift) (halt))
+    (push-fixnum 0) (heap-size) (push-fixnum -26) (fixnum-shift) (halt))
   "A program that keeps 200 MiB of objects alive, and exits with the size of
 the dynamic space in units of 64 MiB.")
 
@@ -169,7 +169,7 @@ runtime options are hidden from the program (VLM draft 0, 4.2)."
          (= 70 (nth-value 2 (run-with-options '((push-fixnum 0) (halt))
                                               '("--dynamic-space-size" "12KiB")))))
   (check "the cap is reported, and the runtime options are not arguments of the program"
-         (= 3 (nth-value 2 (run-with-options '((heap-size) (push-fixnum -26) (fixnum-shift)
+         (= 3 (nth-value 2 (run-with-options '((push-fixnum 1) (heap-size) (push-fixnum -26) (fixnum-shift)
                                                (process-argument-count) (fixnum-add) (halt))
                                              '("--dynamic-space-size" "128"))))))
 (register-test 'test-dynamic-space)
