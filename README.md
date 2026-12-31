@@ -8,7 +8,7 @@ The VLM is defined by its description, [descriptions/vlm.description](descriptio
 
 The proof of concept is complete (see [Decisions](https://github.com/EigenLisp/design-specification/blob/main/plan/02-decisions.md), 2.8), and the versions since are recorded in [CHANGELOG.md](CHANGELOG.md), one for each merged pull request. The kernel is generated for x86-64 Linux, in GNU assembler syntax, and for x86-64 Windows, with the MinGW-w64 binutils. It provides:
 
-1. tagged objects, allocation, and a copying garbage collector, with forwarding objects and weak pointers;
+1. tagged objects, allocation, and a copying garbage collector, with forwarding objects and weak pointers, over a dynamic space that grows (see *Memory*);
 2. calls, tail calls, returns, closures, and the parsing of arguments;
 3. multiple values;
 4. special binding, catch and throw, and cleanups;
@@ -25,6 +25,20 @@ The proof of concept is complete (see [Decisions](https://github.com/EigenLisp/d
 
 The seed, [seed/seed.vasm](seed/seed.vasm), is a reader and an evaluator written in VLM assembly language. `build-seeded-vlm` assembles it and builds it into the kernel, which then reads forms from its standard input and evaluates them: EigenLisp Core is loaded by giving its source to the kernel. The seed's language has the special forms QUOTE, IF, PROGN, SETQ, LAMBDA and FUNCTION, macros, and primitives for the instructions of the VLM. A kernel built without a seed reads a program of VLM instructions from its standard input instead.
 
+## Memory
+
+The dynamic space, the heap, is memory that the kernel obtains from the host as it runs, and grows as a program needs (VLM draft 0, 4.2). It starts at 64 MiB, or larger when an image needs it; when the objects that survive a collection fill more than half of it, the next collection copies into a space twice the size, and when a request does not fit even after a collection, the kernel collects again at once into a space large enough for it.
+
+The runtime option `--dynamic-space-size` *size* sets a cap on the size of one semispace. *Size* is a decimal number of mebibytes, or a number followed by `MiB` or `GiB`, as in `--dynamic-space-size 4GiB`. Runtime options come before the name of the image, and the program does not see them among its arguments:
+
+```
+eigenlisp --dynamic-space-size 4GiB core.image
+```
+
+**The host's limit wins.** However large the cap, the kernel cannot obtain more memory than the host grants it: on Linux, the limits of `ulimit` (`setrlimit`), of cgroups and of the policy of overcommitment; on Windows, the commit limit and the limits of a job object. When the host refuses memory, the dynamic space grows no further, and a program that needs more exhausts the heap there, before the cap. Without the option, no cap applies other than the host's limit. During a collection, the old and the new space are both in use, so the dynamic space may occupy up to twice the cap.
+
+When the heap is exhausted, the kernel writes `EigenLisp VLM: unhandled trap 9` on its standard error and exits with status 70; an invalid runtime option is reported in the same way with the trap 18.
+
 ## Building and Testing
 
 The system `eigl-vlm` requires the system `eigl-metamachine` and the GNU assembler and linker.
@@ -37,7 +51,7 @@ The system `eigl-vlm` requires the system `eigl-metamachine` and the GNU assembl
 (asdf:test-system "eigl-vlm")
 ```
 
-The tests run programs of VLM instructions and of the seed on the kernel: arithmetic, calls, multiple values, closures, the collector and forwarding, the dynamic environment, traps, output, doubles and their traps, literals and computed calls, the exhaustion of the stack, images, the system interface, code objects, and native code, its calls and its place in images. EigenLisp Core is tested on the kernel by its own tests.
+The tests run programs of VLM instructions and of the seed on the kernel: arithmetic, calls, multiple values, closures, the collector and forwarding, the growth of the dynamic space and its cap, the dynamic environment, traps, output, doubles and their traps, literals and computed calls, the exhaustion of the stack, images, the system interface, code objects, and native code, its calls and its place in images. EigenLisp Core is tested on the kernel by its own tests.
 
 ## About
 

@@ -319,6 +319,20 @@
   :action (return (system-call 9 hint size (constant w64 3) (constant w64 34)
                                (constant w64 18446744073709551615) (constant w64 0))))
 
+;;; Returns the address of SIZE octets of new memory from the host, readable,
+;;; writable and filled with zeros, or 0 when the host refuses it (mmap of an
+;;; anonymous private mapping).
+(routine os-map-memory ((size w64))
+  :action
+  (let ((base (system-call 9 (constant w64 0) size (constant w64 3) (constant w64 34)
+                           (constant w64 18446744073709551615) (constant w64 0))))
+    (if (le-u w64 (constant w64 18446744073709547520) base) (return (constant w64 0)))
+    (return base)))
+
+;;; Returns the SIZE octets at BASE, from OS-MAP-MEMORY, to the host (munmap).
+(routine os-unmap-memory ((base w64) (size w64))
+  :action (return (system-call 11 base size)))
+
 ;;; Makes LENGTH octets of pages from START readable and writable, when
 ;;; EXECUTABLE is 0, or readable and executable, when it is 1. Returns 0 on
 ;;; success.

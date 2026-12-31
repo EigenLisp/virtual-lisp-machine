@@ -2,6 +2,23 @@
 
 The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), by the rule of the [plan](https://github.com/EigenLisp/design-specification/blob/main/plan/02-decisions.md), decision 2.4, item 7: each merged pull request that changes the VLM gives it a new version. The versions up to 0.8.2 were assigned on 2026-12-29 by that rule, and may differ from those that `eigl-vlm.asd` stated at the time. Pull request #6, a comment only, gave no version.
 
+## [0.10.0] - 2026-12-31
+
+[#16](https://github.com/EigenLisp/virtual-lisp-machine/pull/16)
+
+### Added
+
+- The runtime option `--dynamic-space-size`, which caps the size of one semispace of the dynamic space; the host's limit wins over it (design-specification, decision 2.27; VLM draft 0, 4.2). Runtime options precede the name of the image, and the instructions `process-argument-count` and `process-argument` no longer count them. An invalid option is fatal, with the trap 18.
+- The instruction `heap-size` (#xBE), which pushes the size of the current space and the cap, or 0 when there is none.
+- The routines `os-map-memory` and `os-unmap-memory` of both layers of the operating system: `mmap` and `munmap` on Linux, `VirtualAlloc` and `VirtualFree` on Windows.
+
+### Changed
+
+- The dynamic space is memory of the host, obtained at run time, in place of two semispaces of 64 MiB reserved in the data of the kernel. Each collection copies into a new space and returns the old one to the host; the space doubles when the objects that survive a collection fill more than half of it, and a request that does not fit after a collection is met by a collection into a space large enough for it. The heap is exhausted (trap 9) only when the host refuses memory, or at the cap. It starts at 64 MiB, or at the size that an image needs.
+- An image larger than 64 MiB is loaded; it was refused.
+- `heap-in-use` counts from the base of the current space, whatever its size.
+- A program read from standard input is read into a buffer of 64 MiB from the host.
+
 ## [0.9.0] - 2026-12-30
 
 [#15](https://github.com/EigenLisp/virtual-lisp-machine/pull/15)
@@ -105,6 +122,7 @@ The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](h
 
 - The VLM of the proof-of-concept pass: its description, from which the Metamachine generates the kernel for x86-64 Linux.
 
+[0.10.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/16
 [0.9.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/15
 [0.8.2]: https://github.com/EigenLisp/virtual-lisp-machine/pull/12
 [0.8.1]: https://github.com/EigenLisp/virtual-lisp-machine/pull/11

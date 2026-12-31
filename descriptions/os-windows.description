@@ -698,6 +698,18 @@
         (set base (host-call "VirtualAlloc" (constant w64 0) size (constant w64 12288) (constant w64 4))))
     (return base)))
 
+;;; Returns the address of SIZE octets of new memory from the host, committed,
+;;; readable, writable and filled with zeros (VirtualAlloc with MEM_COMMIT and
+;;; MEM_RESERVE, PAGE_READWRITE), or 0 when the host refuses it, for example at
+;;; its commit limit.
+(routine os-map-memory ((size w64))
+  :action (return (host-call "VirtualAlloc" (constant w64 0) size (constant w64 12288) (constant w64 4))))
+
+;;; Returns the memory at BASE, from OS-MAP-MEMORY, to the host (VirtualFree
+;;; with MEM_RELEASE, which takes a size of 0).
+(routine os-unmap-memory ((base w64) (size w64))
+  :action (return (zext w64 w32 (host-call "VirtualFree" base (constant w64 0) (constant w64 32768)))))
+
 ;;; Makes LENGTH octets of pages from START readable and writable
 ;;; (PAGE_READWRITE), when EXECUTABLE is 0, or readable and executable
 ;;; (PAGE_EXECUTE_READ), when it is 1, and then flushes the instruction cache of
