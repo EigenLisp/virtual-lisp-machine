@@ -659,6 +659,82 @@ the sixth, in dynamic space, where it survives collections as any object."
                          maps (:octets 0 0 0 0 77 0 0 0))))))
 (register-test 'test-map-table-slot)
 
+(defparameter +allocating-native+
+  '(;; movq 32(%r13), %rsi: its argument, a cons, is held in RSI.
+    #x49 #x8B #x75 #x20
+    ;; subq $8, %r12; movq $32, (%r12): 16 octets, a fixnum.
+    #x49 #x83 #xEC #x08 #x49 #xC7 #x04 #x24 #x20 #x00 #x00 #x00
+    ;; call native-allocate, whose return address is at offset 21.
+    #xE8 #x00 #x00 #x00 #x00
+    ;; addq $8, %r12: drops the memory.
+    #x49 #x83 #xC4 #x08
+    ;; The return of a native function of one argument, with its value in
+  ;; RSI: movq 16(%r13), %r14; leaq 48(%r13), %r12; movq 24(%r13), %r13;
+  ;; subq $8, %r12; movq %rsi, (%r12); ret
+  #x4D #x8B #x75 #x10 #x4D #x8D #x65 #x30 #x4D #x8B #x6D #x18
+  #x49 #x83 #xEC #x08 #x49 #x89 #x34 #x24 #xC3)
+  "The native code of a function of one argument that holds its argument in
+RSI across a call of the entry NATIVE-ALLOCATE, and returns it.")
+
+(defparameter +trapping-native+
+  '(;; subq $8, %r12; movq $14, (%r12): the code 7, a fixnum.
+    #x49 #x83 #xEC #x08 #x49 #xC7 #x04 #x24 #x0E #x00 #x00 #x00
+    ;; movq 32(%r13), %rcx; subq $8, %r12; movq %rcx, (%r12): its argument.
+    #x49 #x8B #x4D #x20 #x49 #x83 #xEC #x08 #x49 #x89 #x0C #x24
+    ;; call native-trap, whose return address is at offset 29.
+    #xE8 #x00 #x00 #x00 #x00
+    ;; movq (%r12), %rsi; addq $8, %r12: the handler's value.
+    #x49 #x8B #x34 #x24 #x49 #x83 #xC4 #x08
+    ;; The return of a native function of one argument, with its value in
+  ;; RSI: movq 16(%r13), %r14; leaq 48(%r13), %r12; movq 24(%r13), %r13;
+  ;; subq $8, %r12; movq %rsi, (%r12); ret
+  #x4D #x8B #x75 #x10 #x4D #x8D #x65 #x30 #x4D #x8B #x6D #x18
+  #x49 #x83 #xEC #x08 #x49 #x89 #x34 #x24 #xC3)
+  "The native code of a function of one argument that traps with the code 7
+and its argument, and returns the value of the trap handler.")
+
+(defun native-with-map (length entry end map-length)
+  "Instructions that push a function whose code has the LENGTH octets of
+native code at the label NATIVE, which calls the kernel's ENTRY by a call whose
+displacement ends at the offset END, and the map table of MAP-LENGTH octets at
+the label MAPS, or none when MAP-LENGTH is NIL."
+  `(,@+code-object+ (literal-octets native ,length)
+    ,@(relocations (list 1 (- end 4) (linkage-index :entry entry) end))
+    ,@(if map-length `((literal-octets maps ,map-length)) '((push-nil)))
+    (install-code) (make-closure 0)))
+
+(defun test-save-records ()
+  "Native code that holds a tagged value in a register across a call of the
+entry NATIVE-ALLOCATE finds it updated by the collector, as the map of the call
+marks it; without a map table the collection is fatal; and NATIVE-TRAP calls
+the trap handler and returns its value."
+  (check "a register marked by the map is updated when every allocation collects"
+         (= 42 (nth-value 2 (run-with-options
+                             `(,@(native-with-map 46 "native-allocate" 21 8)
+                               (push-fixnum 42) (push-nil) (cons) (call 1) (car) (halt)
+                               bytecode (:octets 0)
+                               native (:octets ,@+allocating-native+)
+                               maps (:octets 21 0 0 0 1 0 0 0))
+                             '("--collect-every-allocation")))))
+  (check "a collection at a point of native code without a map table is fatal"
+         (= 70 (nth-value 2 (run-with-options
+                             `(,@(native-with-map 46 "native-allocate" 21 nil)
+                               (push-fixnum 42) (push-nil) (cons) (call 1) (car) (halt)
+                               bytecode (:octets 0)
+                               native (:octets ,@+allocating-native+))
+                             '("--collect-every-allocation")))))
+  (check "a trap of native code calls the handler with its code and object"
+         (= 42 (status `((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil handler)
+                         (push-function) (global-set 0)
+                         ,@(native-with-map 58 "native-trap" 29 8)
+                         (push-fixnum 35) (call 1) (halt)
+                         handler
+                         (argument-ref 0) (argument-ref 1) (fixnum-add) (return-single)
+                         bytecode (:octets 0)
+                         native (:octets ,@+trapping-native+)
+                         maps (:octets 29 0 0 0 0 0 0 0))))))
+(register-test 'test-save-records)
+
 ;;; The native call path (VLM draft 0, 5.4)
 
 (defvar *data-labels* 0
