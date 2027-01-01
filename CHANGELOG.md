@@ -2,6 +2,22 @@
 
 The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), by the rule of the [plan](https://github.com/EigenLisp/design-specification/blob/main/plan/02-decisions.md), decision 2.4, item 7: each merged pull request that changes the VLM gives it a new version. The versions up to 0.8.2 were assigned on 2026-12-29 by that rule, and may differ from those that `eigl-vlm.asd` stated at the time. Pull request #6, a comment only, gave no version.
 
+## [0.15.0] - 2027-01-01
+
+[#21](https://github.com/EigenLisp/virtual-lisp-machine/pull/21)
+
+### Changed
+
+- An instruction that can trap has exactly one result (design-specification, VLM draft 0, section 7.1), so that the value of a trap handler that returns takes its place. Three instructions did not, and a handler that returned from their traps left the stack wrong; on Core, `use-value` after `(truncate 1 0)` signaled that 1 was not a stream. They are changed incompatibly:
+  - `fixnum-truncate`, which pushed the quotient and the remainder, is replaced by `fixnum-quotient` (opcode `#x63`) and `fixnum-remainder` (the new opcode `#x67`). The remainder of any dividend by -1 is 0, without computing it, since the host's division of the most negative fixnum by -1 overflows.
+  - `double-bits`, which pushed the high and the low 32 bits, is replaced by `double-high-bits` (opcode `#x8a`) and `double-low-bits` (the new opcode `#x8e`).
+  - `set-float-trap-mask` pushes its operand after setting the mask.
+- The seed's primitives `%FIXNUM-QUOTIENT`, `%FIXNUM-REMAINDER`, `%DOUBLE-HIGH-BITS`, `%DOUBLE-LOW-BITS` and `%SET-FLOAT-TRAP-MASK` use them, with the same results as before.
+
+### Fixed
+
+- Twelve instructions, of eight rules, trapped on an operand that they had read with `peek` but not yet popped: the four of double arithmetic, `double-sqrt`, the three comparisons of doubles, `double-from-fixnum`, `double-truncate`, `heap-size` and `save-image`. A trap handler that returns a value, such as Core's restart `use-value`, then returned into the instruction with its operands still on the stack beneath the value, and the code after it read the wrong values. On Core, `(handler-bind ((type-error (lambda (c) (use-value 2d0 c)))) (list 10 20 (%double-add 'a 1d0) 30))` signaled that 10 was not a function. On the path that traps, each of these instructions now pops its operands first and traps with the one that it checked, as the other instructions do. The check still reads them without popping, so that they stay roots of the collector while the instruction allocates.
+
 ## [0.14.0] - 2027-01-01
 
 [#20](https://github.com/EigenLisp/virtual-lisp-machine/pull/20)
@@ -163,6 +179,7 @@ The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](h
 
 - The VLM of the proof-of-concept pass: its description, from which the Metamachine generates the kernel for x86-64 Linux.
 
+[0.14.1]: https://github.com/EigenLisp/virtual-lisp-machine/pull/21
 [0.14.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/20
 [0.13.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/19
 [0.12.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/18
