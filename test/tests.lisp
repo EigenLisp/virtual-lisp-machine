@@ -310,6 +310,28 @@ the result of the instruction."
                         (push-fixnum 99) (return-single))))))
 (register-test 'test-traps)
 
+(defun test-traps-after-pops ()
+  "An instruction that traps pops its operands first, so that the value of a
+handler that returns replaces its result and the stack below is as the
+instruction leaves it: the value 99 pushed before the operands is added to the
+code that the handler returns."
+  (flet ((handled (operations)
+           (status `((argument-count) (push-fixnum 0) (fixnum-eq) (jump-if-nil handler)
+                     (push-function) (global-set 0)
+                     (push-fixnum 99) ,@operations (fixnum-add) (halt)
+                     handler
+                     (argument-ref 0) (return-single)))))
+    (check "DOUBLE-FADD of a fixnum, the operand on top" (= 111 (handled '((push-fixnum 1) (push-fixnum 2) (double-fadd)))))
+    (check "DOUBLE-FMUL of a fixnum, the operand below"
+           (= 111 (handled '((push-fixnum 1) (push-fixnum 2) (double-from-fixnum) (double-fmul)))))
+    (check "DOUBLE-SQRT of a fixnum" (= 111 (handled '((push-fixnum 1) (double-sqrt)))))
+    (check "DOUBLE-FLT of a fixnum" (= 111 (handled '((push-fixnum 1) (push-fixnum 2) (double-flt)))))
+    (check "DOUBLE-TRUNCATE of a fixnum" (= 111 (handled '((push-fixnum 1) (double-truncate)))))
+    (check "DOUBLE-FROM-FIXNUM of a double"
+           (= 100 (handled '((push-fixnum 1) (double-from-fixnum) (double-from-fixnum)))))
+    (check "HEAP-SIZE of a selector out of range" (= 118 (handled '((push-fixnum 5) (heap-size)))))))
+(register-test 'test-traps-after-pops)
+
 (defun test-output ()
   "Writing an octet vector to standard output."
   (check "the kernel writes hi"
