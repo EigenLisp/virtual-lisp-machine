@@ -27,12 +27,15 @@
 ;;;; pointer, #xFF, declares no boxed slot and one word, its referent, which the
 ;;;; collector does not scan but updates after copying (VLM draft 0, 3.6).
 ;;;;
-;;;; A code object has five boxed slots: its constants, its length in octets as
+;;;; A code object has six boxed slots: its constants, its length in octets as
 ;;;; a fixnum, the address of its native code in the code space, or 0 when it
-;;;; has none, and the octet vector of its native code and the simple vector of
-;;;; its relocations, or NIL; its instructions follow (plan decision 2.22). The
-;;;; address is aligned to 16 octets, so it reads as a fixnum. An image keeps
-;;;; the native code in the last two slots, and the loader installs it again.
+;;;; has none, the octet vector of its native code and the simple vector of its
+;;;; relocations, or NIL, and the octet vector of its map table, or NIL; its
+;;;; instructions follow (plan decision 2.22; native back end, draft 0, 5.4).
+;;;; The address is aligned to 16 octets, so it reads as a fixnum. An image
+;;;; keeps the native code in the fourth and fifth slots and the map table in
+;;;; the sixth, and the loader installs the native code again. The map table
+;;;; is data, and stays in dynamic space: the code space holds only code.
 ;;;;
 ;;;; Frames on the object stack (it grows toward lower addresses). After a
 ;;;; call of N arguments, FRAME points at: +0 the argument count, +8 the return
@@ -214,17 +217,19 @@
 (routine make-code-from ((length w64) (source w64))
   :action
   (let ((words (shr w64 (add w64 length (constant w64 7)) (constant w64 3))))
-    (let ((base (call allocate (shl w64 (add w64 words (constant w64 6)) (constant w64 3)))))
-      (store w64 base (or w64 (shl w64 (add w64 words (constant w64 5)) (constant w64 32))
-                           (constant w64 1359)))
+    (let ((base (call allocate (shl w64 (add w64 words (constant w64 7)) (constant w64 3)))))
+      ;; Widetag #x4F, six boxed slots.
+      (store w64 base (or w64 (shl w64 (add w64 words (constant w64 6)) (constant w64 32))
+                           (constant w64 1615)))
       (store w64 (add w64 base (constant w64 8))
              (add w64 (address nil-object) (constant w64 9)))
       (store w64 (add w64 base (constant w64 16)) (shl w64 length (constant w64 1)))
       (store w64 (add w64 base (constant w64 32)) (add w64 (address nil-object) (constant w64 9)))
       (store w64 (add w64 base (constant w64 40)) (add w64 (address nil-object) (constant w64 9)))
+      (store w64 (add w64 base (constant w64 48)) (add w64 (address nil-object) (constant w64 9)))
       (let ((index (constant w64 0)))
         (loop (if (eq w64 index length) (exit))
-              (store w8 (add w64 (add w64 base (constant w64 48)) index)
+              (store w8 (add w64 (add w64 base (constant w64 56)) index)
                      (load w8 (add w64 source index)))
               (set index (add w64 index (constant w64 1)))))
       (return (add w64 base (constant w64 9))))))
@@ -563,7 +568,7 @@
 (routine code-bytes ((fn w64))
   :inline t
   :action
-  (return (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 39))))
+  (return (add w64 (load w64 (add w64 fn (constant w64 3))) (constant w64 47))))
 
 ;;; Forwards every word in the range [START, END).
 (routine forward-range ((start w64) (end w64))
@@ -1577,18 +1582,20 @@
   :action (let ((length (sar w64 (load w64 (sub w64 (peek stack 1) (constant w64 1)))
                              (constant w64 1))))
             (let ((words (shr w64 (add w64 length (constant w64 7)) (constant w64 3))))
-              (let ((base (call allocate (shl w64 (add w64 words (constant w64 6)) (constant w64 3))))
+              (let ((base (call allocate (shl w64 (add w64 words (constant w64 7)) (constant w64 3))))
                     (constants (pop stack))
                     (octets (pop stack))
                     (index (constant w64 0)))
-                (store w64 base (or w64 (shl w64 (add w64 words (constant w64 5)) (constant w64 32))
-                                    (constant w64 1359)))
+                ;; Widetag #x4F, six boxed slots.
+                (store w64 base (or w64 (shl w64 (add w64 words (constant w64 6)) (constant w64 32))
+                                    (constant w64 1615)))
                 (store w64 (add w64 base (constant w64 8)) constants)
                 (store w64 (add w64 base (constant w64 16)) (shl w64 length (constant w64 1)))
                 (store w64 (add w64 base (constant w64 32)) (add w64 (address nil-object) (constant w64 9)))
                 (store w64 (add w64 base (constant w64 40)) (add w64 (address nil-object) (constant w64 9)))
+                (store w64 (add w64 base (constant w64 48)) (add w64 (address nil-object) (constant w64 9)))
                 (loop (if (eq w64 index length) (exit))
-                      (store w8 (add w64 (add w64 base (constant w64 48)) index)
+                      (store w8 (add w64 (add w64 base (constant w64 56)) index)
                              (load w8 (add w64 (add w64 octets (constant w64 7)) index)))
                       (set index (add w64 index (constant w64 1))))
                 (push stack (add w64 base (constant w64 9)))))))
@@ -1631,8 +1638,11 @@
         (end (and w64 (add w64 (add w64 start length) (constant w64 4095)) (not w64 (constant w64 4095)))))
     (return (call os-protect-code first (sub w64 end first) executable))))
 
-;;; Installs native code for a code object: pops a simple vector of
-;;; relocations, or NIL, an octet vector of native code, and the code object.
+;;; Installs native code for a code object: pops the octet vector of its map
+;;; table, or NIL, a simple vector of relocations, or NIL, an octet vector of
+;;; native code, and the code object. The map table is stored in the sixth slot
+;;; of the code object, in dynamic space; only the native code goes to the code
+;;; space.
 ;;; The code is copied into a range of the code space, and each relocation, four
 ;;; fixnums, is applied: a kind, the position of its field in the code, the
 ;;; index of an entry of LINKAGE, and the position of the end of its
@@ -1645,12 +1655,14 @@
 (rule install-code ()
   :image ((opcode #xb8))
   :action
-  (let ((relocations (pop stack))
+  (let ((maps (pop stack))
+        (relocations (pop stack))
         (octets (pop stack))
         (code (pop stack)))
     (if (eq w64 (call install-native code octets relocations) (constant w64 0))
         (seq (store w64 (add w64 code (constant w64 23)) octets)
              (store w64 (add w64 code (constant w64 31)) relocations)
+             (store w64 (add w64 code (constant w64 39)) maps)
              (push stack code))
         (push stack (add w64 (address nil-object) (constant w64 9))))))
 

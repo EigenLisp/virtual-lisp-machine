@@ -2,6 +2,15 @@
 
 The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), by the rule of the [plan](https://github.com/EigenLisp/design-specification/blob/main/plan/02-decisions.md), decision 2.4, item 7: each merged pull request that changes the VLM gives it a new version. The versions up to 0.8.2 were assigned on 2026-12-29 by that rule, and may differ from those that `eigl-vlm.asd` stated at the time. Pull request #6, a comment only, gave no version.
 
+## [0.13.0] - 2027-01-01
+
+[#19](https://github.com/EigenLisp/virtual-lisp-machine/pull/19)
+
+### Changed
+
+- A code object has a sixth boxed slot, the octet vector of its map table, or NIL (design-specification, native back end draft 0, section 5, item 4; plan decision 2.22, item 1, revised 2027-01-01). Its bytecode therefore begins 8 octets later. The map table is data, and stays in dynamic space; the code space holds only code.
+- `install-code` pops a fourth operand, the map table, or NIL, above the relocations, and stores it in the sixth slot with the native code. This is incompatible: EigenLisp Core passes the new operand from common-lisp-core #38, and the two are merged together.
+
 ## [0.12.0] - 2026-12-31
 
 [#18](https://github.com/EigenLisp/virtual-lisp-machine/pull/18)
@@ -142,6 +151,7 @@ The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](h
 
 - The VLM of the proof-of-concept pass: its description, from which the Metamachine generates the kernel for x86-64 Linux.
 
+[0.13.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/19
 [0.12.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/18
 [0.11.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/17
 [0.10.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/16
