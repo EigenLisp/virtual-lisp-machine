@@ -50,8 +50,17 @@ on the drive Z:, which is the root of the file system."
          (= 42 (status '((push-fixnum 6) (push-fixnum 7) (fixnum-mul) (halt)))))
   (check "100 minus 58 is 42"
          (= 42 (status '((push-fixnum 100) (push-fixnum 58) (fixnum-sub) (halt)))))
-  (check "truncate 47 by 10 leaves 7"
-         (= 7 (status '((push-fixnum 47) (push-fixnum 10) (fixnum-truncate) (halt)))))
+  (check "the quotient of 47 by 10 is 4"
+         (= 4 (status '((push-fixnum 47) (push-fixnum 10) (fixnum-quotient) (halt)))))
+  (check "the remainder of 47 by 10 is 7"
+         (= 7 (status '((push-fixnum 47) (push-fixnum 10) (fixnum-remainder) (halt)))))
+  (check "the quotient of -47 by 10 is -4, and its remainder -7"
+         (= 3 (status '((push-fixnum -47) (push-fixnum 10) (fixnum-quotient)
+                        (push-fixnum -47) (push-fixnum 10) (fixnum-remainder)
+                        (fixnum-sub) (halt)))))
+  (check "the most negative fixnum has no remainder by -1"
+         (= 0 (status '((push-fixnum -1) (push-fixnum 62) (fixnum-shift)
+                        (push-fixnum -1) (fixnum-remainder) (halt)))))
   (check "a left shift by 3 of 5 is 40"
          (= 40 (status '((push-fixnum 5) (push-fixnum 3) (fixnum-shift) (halt)))))
   (check "a right shift by 2 of -8 is -2"
@@ -329,7 +338,12 @@ code that the handler returns."
     (check "DOUBLE-TRUNCATE of a fixnum" (= 111 (handled '((push-fixnum 1) (double-truncate)))))
     (check "DOUBLE-FROM-FIXNUM of a double"
            (= 100 (handled '((push-fixnum 1) (double-from-fixnum) (double-from-fixnum)))))
-    (check "HEAP-SIZE of a selector out of range" (= 118 (handled '((push-fixnum 5) (heap-size)))))))
+    (check "HEAP-SIZE of a selector out of range" (= 118 (handled '((push-fixnum 5) (heap-size)))))
+    (check "FIXNUM-QUOTIENT by zero" (= 103 (handled '((push-fixnum 1) (push-fixnum 0) (fixnum-quotient)))))
+    (check "FIXNUM-REMAINDER by zero" (= 103 (handled '((push-fixnum 1) (push-fixnum 0) (fixnum-remainder)))))
+    (check "DOUBLE-HIGH-BITS of a fixnum" (= 111 (handled '((push-fixnum 1) (double-high-bits)))))
+    (check "DOUBLE-LOW-BITS of a fixnum" (= 111 (handled '((push-fixnum 1) (double-low-bits)))))
+    (check "SET-FLOAT-TRAP-MASK of NIL" (= 100 (handled '((push-nil) (set-float-trap-mask)))))))
 (register-test 'test-traps-after-pops)
 
 (defun test-output ()
@@ -366,11 +380,13 @@ code that the handler returns."
                         (double-flt) (jump-if-nil wrong) (push-fixnum 1) (halt)
                         wrong (push-fixnum 0) (halt)))))
   (check "the high bits of 1.0 begin with #x3F"
-         (= #x3F (status (quote ((push-fixnum 1) (double-from-fixnum) (double-bits)
-                                 (drop) (push-fixnum -24) (fixnum-shift) (halt))))))
+         (= #x3F (status (quote ((push-fixnum 1) (double-from-fixnum) (double-high-bits) (push-fixnum -24) (fixnum-shift) (halt))))))
+  (check "the low bits of a double float"
+         (= 5 (status '((push-fixnum #x3FF00000) (push-fixnum 5) (double-from-bits)
+                        (double-low-bits) (halt)))))
   (check "bits round-trip through a double float"
          (= #x3F (status '((push-fixnum #x3FF00000) (push-fixnum 0) (double-from-bits)
-                           (double-bits) (drop) (push-fixnum -24) (fixnum-shift) (halt)))))
+                           (double-high-bits) (push-fixnum -24) (fixnum-shift) (halt)))))
   (check "an operand that is not a double float traps"
          (= 70 (status '((push-fixnum 1) (push-fixnum 2) (double-fadd) (halt))))))
 (register-test 'test-doubles)
@@ -405,7 +421,7 @@ decision 2.20); subnormal results and exact zeros do not trap."
     (check "a difference of equal operands does not trap"
            (= 7 (float-trap-code (append (double #x00100000) (double #x00100000) '((double-fsub))))))
     (check "a masked overflow returns an infinity, and the mask reads back"
-           (= 15 (status (append '((push-fixnum 15) (set-float-trap-mask))
+           (= 15 (status (append '((push-fixnum 15) (set-float-trap-mask) (drop))
                                  (double #x7FE00000) (double #x7FE00000)
                                  '((double-fmul) (drop) (float-trap-mask) (halt))))))))
 (register-test 'test-float-traps)
@@ -806,7 +822,7 @@ catch frames of either kind, and trap."
                                 '((argument-ref 0) (push-fixnum 1) (call 1) (return-single)))))
   (check "a native function recurses natively: the sum of 1 to 100 is 5050"
          (= 186 (run-with-natives '((global-ref 1) (push-fixnum 100) (call 1)
-                                    (push-fixnum 256) (fixnum-truncate) (halt))
+                                    (push-fixnum 256) (fixnum-remainder) (halt))
                                   '((argument-ref 0) (push-fixnum 0) (fixnum-eq) (jump-if-nil step)
                                     (push-fixnum 0) (return-single)
                                     step

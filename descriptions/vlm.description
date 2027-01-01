@@ -1853,8 +1853,9 @@
                 (seq (call trap (constant w64 3) a (constant w64 1)) (dispatch)))
             (push stack (mul w64 (sar w64 a (constant w64 1)) b))))
 
-;;; Pushes the quotient and the remainder of truncating division.
-(rule fixnum-truncate ()
+;;; Pushes the quotient of truncating division; traps with code 4 when the
+;;; divisor is zero, and with code 3 when the quotient is not a fixnum.
+(rule fixnum-quotient ()
   :image ((opcode #x63))
   :action (let ((b (pop stack)) (a (pop stack)))
             (if (ne w64 (and w64 a (constant w64 1)) (constant w64 0))
@@ -1869,8 +1870,26 @@
               (if (and w64 (eq w64 y (constant w64 -1))
                        (eq w64 x (constant w64 -4611686018427387904)))
                   (seq (call trap (constant w64 3) a (constant w64 1)) (dispatch)))
-              (push stack (shl w64 (div-s w64 x y) (constant w64 1)))
-              (push stack (shl w64 (rem-s w64 x y) (constant w64 1))))))
+              (push stack (shl w64 (div-s w64 x y) (constant w64 1))))))
+
+;;; Pushes the remainder of truncating division, of the sign of the dividend;
+;;; traps with code 4 when the divisor is zero.
+(rule fixnum-remainder ()
+  :image ((opcode #x67))
+  :action (let ((b (pop stack)) (a (pop stack)))
+            (if (ne w64 (and w64 a (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) a (constant w64 1)) (dispatch)))
+            (if (ne w64 (and w64 b (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) b (constant w64 1)) (dispatch)))
+            (if (eq w64 b (constant w64 0))
+                (seq (call trap (constant w64 4) a (constant w64 1)) (dispatch)))
+            ;; A divisor of -1 leaves no remainder; dividing the most negative
+            ;; fixnum by it would overflow the host's division.
+            (if (eq w64 b (constant w64 -2))
+                (push stack (constant w64 0))
+                (push stack (shl w64 (rem-s w64 (sar w64 a (constant w64 1))
+                                            (sar w64 b (constant w64 1)))
+                                 (constant w64 1))))))
 
 (affix fixnum-comparison (lt-s le-s eq))
 
@@ -2099,13 +2118,15 @@
   :image ((opcode #x8c))
   :action (push stack (load w64 (address float-trap-mask))))
 
-;;; Pops a fixnum and makes it the trap enables of floating-point exceptions;
-;;; traps with code 1 when it is not a fixnum.
+;;; Pops a fixnum, makes it the trap enables of floating-point exceptions, and
+;;; pushes it; traps with code 1 when it is not a fixnum.
 (rule set-float-trap-mask ()
   :image ((opcode #x8d))
-  :action (seq (if (ne w64 (and w64 (peek stack 0) (constant w64 1)) (constant w64 0))
-                   (seq (call trap (constant w64 1) (peek stack 0) (constant w64 1)) (dispatch)))
-               (store w64 (address float-trap-mask) (pop stack))))
+  :action (let ((mask (pop stack)))
+            (if (ne w64 (and w64 mask (constant w64 1)) (constant w64 0))
+                (seq (call trap (constant w64 1) mask (constant w64 1)) (dispatch)))
+            (store w64 (address float-trap-mask) mask)
+            (push stack mask)))
 
 (affix double-comparison (flt fle feq))
 
@@ -2140,14 +2161,23 @@
                        (seq (call trap (constant w64 3) a (constant w64 1)) (dispatch)))
                    (push stack (shl w64 n (constant w64 1)))))))
 
-;;; Pushes the high and the low 32 bits of a double float as fixnums.
-(rule double-bits ()
+;;; Pushes the high 32 bits of a double float as a fixnum.
+(rule double-high-bits ()
   :image ((opcode #x8a))
   :action (seq (if (eq w64 (call double-p (peek stack 0)) (constant w64 0))
-                   (seq (call trap (constant w64 12) (peek stack 0) (constant w64 1)) (dispatch)))
-               (let ((bits (load w64 (sub w64 (pop stack) (constant w64 1)))))
-                 (push stack (shl w64 (shr w64 bits (constant w64 32)) (constant w64 1)))
-                 (push stack (shl w64 (and w64 bits (constant w64 4294967295)) (constant w64 1))))))
+                   (let ((x0 (pop stack))) (call trap (constant w64 12) x0 (constant w64 1)) (dispatch)))
+               (push stack (shl w64 (shr w64 (load w64 (sub w64 (pop stack) (constant w64 1)))
+                                         (constant w64 32))
+                                (constant w64 1)))))
+
+;;; Pushes the low 32 bits of a double float as a fixnum.
+(rule double-low-bits ()
+  :image ((opcode #x8e))
+  :action (seq (if (eq w64 (call double-p (peek stack 0)) (constant w64 0))
+                   (let ((x0 (pop stack))) (call trap (constant w64 12) x0 (constant w64 1)) (dispatch)))
+               (push stack (shl w64 (and w64 (load w64 (sub w64 (pop stack) (constant w64 1)))
+                                         (constant w64 4294967295))
+                                (constant w64 1)))))
 
 ;;; Pops the low and the high 32 bits, as fixnums, and pushes the double float.
 (rule double-from-bits ()

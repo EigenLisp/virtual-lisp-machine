@@ -218,7 +218,7 @@
   (global-ref string-equal) (local-ref name) (literal "RETURN") (call 2) (jump-if-nil unknown)
   (push-fixnum 13) (make-character) (return-single)
   unknown
-  (push-fixnum 1) (push-fixnum 0) (fixnum-truncate)
+  (push-fixnum 1) (push-fixnum 0) (fixnum-quotient)
   single
   (local-ref code) (make-character) (return-single))
 
@@ -240,7 +240,7 @@
   (jump end)
   element-after-dot
   ;; A token beginning with a dot, such as a symbol: not supported by the seed.
-  (push-fixnum 1) (push-fixnum 0) (fixnum-truncate)
+  (push-fixnum 1) (push-fixnum 0) (fixnum-quotient)
   element
   (global-ref read) (call 0) (push-nil) (cons) (local-set cell)
   (local-ref head) (jump-if-not-nil append)
@@ -291,7 +291,7 @@
   (local-ref code) (push-fixnum 92) (fixnum-eq) (jump-if-nil bad-dispatch)
   (global-ref read-character) (call 0) (return-single)
   bad-dispatch
-  (push-fixnum 1) (push-fixnum 0) (fixnum-truncate)
+  (push-fixnum 1) (push-fixnum 0) (fixnum-quotient)
   token
   (local-ref code) (global-set unread-char)
   (global-ref read-token) (call 0) (local-set length)
@@ -476,8 +476,8 @@
 (primitive "%FIXNUM-ADD" 2 (argument-ref 0) (argument-ref 1) (fixnum-add))
 (primitive "%FIXNUM-SUB" 2 (argument-ref 0) (argument-ref 1) (fixnum-sub))
 (primitive "%FIXNUM-MUL" 2 (argument-ref 0) (argument-ref 1) (fixnum-mul))
-(primitive "%FIXNUM-QUOTIENT" 2 (argument-ref 0) (argument-ref 1) (fixnum-truncate) (drop))
-(primitive "%FIXNUM-REMAINDER" 2 (argument-ref 0) (argument-ref 1) (fixnum-truncate) (swap) (drop))
+(primitive "%FIXNUM-QUOTIENT" 2 (argument-ref 0) (argument-ref 1) (fixnum-quotient))
+(primitive "%FIXNUM-REMAINDER" 2 (argument-ref 0) (argument-ref 1) (fixnum-remainder))
 (primitive "%FIXNUM-LESS" 2 (argument-ref 0) (argument-ref 1) (fixnum-lt-s))
 (primitive "%FIXNUM-LESS-EQUAL" 2 (argument-ref 0) (argument-ref 1) (fixnum-le-s))
 (primitive "%FIXNUM-EQUAL" 2 (argument-ref 0) (argument-ref 1) (fixnum-eq))
@@ -519,11 +519,11 @@
 (primitive "%DOUBLE-LESS" 2 (argument-ref 0) (argument-ref 1) (double-flt))
 (primitive "%DOUBLE-LESS-EQUAL" 2 (argument-ref 0) (argument-ref 1) (double-fle))
 (primitive "%DOUBLE-EQUAL" 2 (argument-ref 0) (argument-ref 1) (double-feq))
-(primitive "%DOUBLE-HIGH-BITS" 1 (argument-ref 0) (double-bits) (drop))
-(primitive "%DOUBLE-LOW-BITS" 1 (argument-ref 0) (double-bits) (swap) (drop))
+(primitive "%DOUBLE-HIGH-BITS" 1 (argument-ref 0) (double-high-bits))
+(primitive "%DOUBLE-LOW-BITS" 1 (argument-ref 0) (double-low-bits))
 (primitive "%DOUBLE-FROM-BITS" 2 (argument-ref 0) (argument-ref 1) (double-from-bits))
 (primitive "%FLOAT-TRAP-MASK" 0 (float-trap-mask))
-(primitive "%SET-FLOAT-TRAP-MASK" 1 (argument-ref 0) (set-float-trap-mask) (argument-ref 0))
+(primitive "%SET-FLOAT-TRAP-MASK" 1 (argument-ref 0) (set-float-trap-mask))
 
 ;;; Start: the symbol table, the buffers, the symbols of the special forms,
 ;;; the primitives; then read and evaluate forms until the end of input.
