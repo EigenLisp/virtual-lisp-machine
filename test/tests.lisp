@@ -609,14 +609,14 @@ and the position of the end of the instruction."
 the linkage table, and the ranges of code objects that do not survive a
 collection are freed."
   (check "installed code that returns 42 is called"
-         (= 42 (status `(,@+code-object+ (literal-octets native 11) (push-nil) (install-code)
+         (= 42 (status `(,@+code-object+ (literal-octets native 11) (push-nil) (push-nil) (install-code)
                          (call-native) (halt)
                          bytecode (:octets 0)
                          native (:octets #x48 #xB8 84 0 0 0 0 0 0 0 #xC3)))))
   (check "a relocation of 64 bits holds the address of an item of data"
          (= 1 (status `(,@+code-object+ (literal-octets native 15)
                         ,@(relocations (list 0 2 (linkage-index :data "nil-object") 10))
-                        (install-code) (call-native) (push-nil) (eq) (jump-if-nil bad)
+                        (push-nil) (install-code) (call-native) (push-nil) (eq) (jump-if-nil bad)
                         (push-fixnum 1) (halt)
                         bad (push-fixnum 2) (halt)
                         bytecode (:octets 0)
@@ -626,7 +626,7 @@ collection are freed."
          (= (+ 21 (if (windows-p) 1 0))
             (status `(,@+code-object+ (literal-octets native 13)
                       ,@(relocations (list 1 1 (linkage-index :routine "os-host") 5))
-                      (install-code) (dup) (jump-if-nil none) (call-native) (halt)
+                      (push-nil) (install-code) (dup) (jump-if-nil none) (call-native) (halt)
                       none (push-fixnum 99) (halt)
                       bytecode (:octets 0)
                       ;; call os_host; addq $21, %rax; shlq $1, %rax; ret
@@ -634,12 +634,30 @@ collection are freed."
   (check "the ranges of code objects that do not survive collections are reused"
          (= 1 (status `((push-fixnum 20000)
                         top (dup) (push-fixnum 0) (fixnum-eq) (jump-if-nil body) (push-fixnum 1) (halt)
-                        body ,@+code-object+ (literal-octets native 11) (push-nil) (install-code)
+                        body ,@+code-object+ (literal-octets native 11) (push-nil) (push-nil) (install-code)
                         (jump-if-nil fail) (collect) (drop) (push-fixnum 1) (fixnum-sub) (jump top)
                         fail (push-fixnum 2) (halt)
                         bytecode (:octets 0)
                         native (:octets #x48 #xB8 84 0 0 0 0 0 0 0 #xC3))))))
 (register-test 'test-native-code)
+
+(defun test-map-table-slot ()
+  "A code object has six boxed slots, and INSTALL-CODE stores the map table in
+the sixth, in dynamic space, where it survives collections as any object."
+  (check "a new code object has six boxed slots, the sixth NIL"
+         (= 1 (status `(,@+code-object+ (dup) (object-size) (drop) (push-fixnum 6) (fixnum-eq)
+                        (jump-if-nil bad) (push-fixnum 5) (object-ref) (jump-if-nil good)
+                        bad (push-fixnum 2) (halt)
+                        good (push-fixnum 1) (halt)
+                        bytecode (:octets 0)))))
+  (check "the map table is stored in the sixth slot and survives a collection"
+         (= 77 (status `(,@+code-object+ (literal-octets native 11) (push-nil)
+                         (literal-octets maps 8) (install-code) (collect) (drop)
+                         (push-fixnum 5) (object-ref) (push-fixnum 4) (raw-ref8) (halt)
+                         bytecode (:octets 0)
+                         native (:octets #x48 #xB8 84 0 0 0 0 0 0 0 #xC3)
+                         maps (:octets 0 0 0 0 77 0 0 0))))))
+(register-test 'test-map-table-slot)
 
 ;;; The native call path (VLM draft 0, 5.4)
 
@@ -658,7 +676,7 @@ instructions refer to, to be placed at the end of the program."
       (values `((literal-octets ,bytecode-label ,(length bytecode)) (push-nil) (make-code)
                 (literal-octets ,native-label ,(length native))
                 ,@(if relocations (apply #'relocations relocations) '((push-nil)))
-                (install-code) (make-closure 0))
+                (push-nil) (install-code) (make-closure 0))
               `(,bytecode-label (:octets ,@(coerce bytecode 'list))
                 ,native-label (:octets ,@(coerce native 'list)))))))
 
