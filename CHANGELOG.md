@@ -2,6 +2,18 @@
 
 The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), by the rule of the [plan](https://github.com/EigenLisp/design-specification/blob/main/plan/02-decisions.md), decision 2.4, item 7: each merged pull request that changes the VLM gives it a new version. The versions up to 0.8.2 were assigned on 2026-12-29 by that rule, and may differ from those that `eigl-vlm.asd` stated at the time. Pull request #6, a comment only, gave no version.
 
+## [0.14.0] - 2027-01-01
+
+[#20](https://github.com/EigenLisp/virtual-lisp-machine/pull/20)
+
+### Added
+
+- The save records of native code (design-specification, native back end draft 0, section 5):
+  - The entries `native-allocate` and `native-trap`. Native code calls them with its operands on the object stack. Each pushes a save record and links it into a chain whose head is the new data item `native-save-chain`. `native-allocate` then allocates, possibly collecting, and replaces the size with the address of the memory. `native-trap` calls the trap handler through `native-call` and replaces the code and object with the handler's value. Each then restores the registers and returns.
+  - The collector walks the chain of records. For each record it finds the map of the collector point in the map table of the function saved in the record, by binary search on the offset of the return address. It forwards the registers the map marks and the function. A record with no map table, or no entry for its offset, is fatal (code 20).
+  - A non-local exit that restores the host stack pointer from `native-transfer` first drops the records below it.
+- Tests that run hand-written native code: a value held in RSI across `native-allocate` survives a collection at every allocation when the map marks it, and the same code without a map table is fatal; `native-trap` returns the handler's value.
+
 ## [0.13.0] - 2027-01-01
 
 [#19](https://github.com/EigenLisp/virtual-lisp-machine/pull/19)
@@ -151,6 +163,7 @@ The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](h
 
 - The VLM of the proof-of-concept pass: its description, from which the Metamachine generates the kernel for x86-64 Linux.
 
+[0.14.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/20
 [0.13.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/19
 [0.12.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/18
 [0.11.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/17

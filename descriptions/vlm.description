@@ -418,6 +418,66 @@
 ;;; slots of NIL and T, and the calling function. The program counter is
 ;;; rebased on the code of the function after collection.
 
+;;; Forwards the roots in the save records of native code: in each record of
+;;; the chain, the registers that the map of its collector point marks as
+;;; tagged, and the function (native back end, draft 0, 5.3 and 5.4). The map
+;;; is read before the function is forwarded; forwarding changes only the
+;;; header of an object, so the slots and the octets read stay valid.
+(routine forward-save-records ()
+  :action
+  (let ((record (load w64 (address native-save-chain))))
+    (loop (if (eq w64 record (constant w64 0)) (exit))
+          (let ((mask (call native-map record))
+                (index (constant w64 0)))
+            (loop (if (eq w64 index (constant w64 8)) (exit))
+                  (if (ne w64 (and w64 mask (shl w64 (constant w64 1) index)) (constant w64 0))
+                      (let ((slot (add w64 record (add w64 (constant w64 24) (shl w64 index (constant w64 3))))))
+                        (store w64 slot (call forward (load w64 slot)))))
+                  (set index (add w64 index (constant w64 1))))
+            (store w64 (add w64 record (constant w64 16))
+                   (call forward (load w64 (add w64 record (constant w64 16))))))
+          (set record (load w64 record)))
+    (return (constant w64 0))))
+
+;;; The map of the collector point of the save RECORD: the bits of the
+;;; registers that hold tagged values, from the map table of the function in
+;;; the record, by binary search on the offset of the return address. Fatal
+;;; (code 20) when the function has no map table or the table no entry.
+(routine native-map ((record w64))
+  :action
+  (let ((code (load w64 (add w64 (load w64 (add w64 record (constant w64 16))) (constant w64 3)))))
+    (let ((table (load w64 (add w64 code (constant w64 39))))
+          (offset (sub w64 (load w64 (add w64 record (constant w64 8)))
+                       (load w64 (add w64 code (constant w64 15))))))
+      (if (eq w64 table (add w64 (address nil-object) (constant w64 9)))
+          (call fatal (constant w64 20)))
+      (let ((low (constant w64 0))
+            (high (shr w64 (sar w64 (load w64 (sub w64 table (constant w64 1))) (constant w64 1))
+                       (constant w64 3))))
+        (loop (if (le-u w64 high low) (call fatal (constant w64 20)))
+              (let ((middle (shr w64 (add w64 low high) (constant w64 1))))
+                (let ((entry (load w64 (add w64 (add w64 table (constant w64 7))
+                                            (shl w64 middle (constant w64 3))))))
+                  (let ((key (and w64 entry (constant w64 4294967295))))
+                    (if (eq w64 key offset)
+                        (return (and w64 (shr w64 entry (constant w64 32)) (constant w64 65535))))
+                    (if (lt-u w64 key offset)
+                        (set low (add w64 middle (constant w64 1)))
+                        (set high middle))))))
+        (return (constant w64 0))))))
+
+;;; Drops the save records of native code below the host stack pointer
+;;; POINTER, which a non-local exit is about to restore: their entries will
+;;; not return (native back end, draft 0, 5.7).
+(routine drop-save-records ((pointer w64))
+  :action
+  (let ((record (load w64 (address native-save-chain))))
+    (loop (if (eq w64 record (constant w64 0)) (exit))
+          (if (le-u w64 pointer record) (exit))
+          (set record (load w64 record)))
+    (store w64 (address native-save-chain) record)
+    (return (constant w64 0))))
+
 (routine collect-garbage ()
   :action
   (let ((state (address heap-state)))
@@ -457,6 +517,7 @@
     (call forward-range (add w64 (address t-object) (constant w64 8))
           (add w64 (address t-object) (constant w64 48)))
     (call forward-range (add w64 state (constant w64 48)) (add w64 state (constant w64 56)))
+    (call forward-save-records)
     ;; Scan the copied objects.
     (loop (let ((scan (load w64 (add w64 state (constant w64 32)))))
             (if (eq w64 scan (load w64 state)) (exit))
@@ -1315,7 +1376,8 @@
                 (tag (pop stack)))
             (if (eq w64 (call throw-to tag value) (constant w64 1))
                 (seq (call trap (constant w64 8) tag (constant w64 1)) (dispatch))
-                (seq (set-host-stack (load w64 (address native-transfer)))
+                (seq (call drop-save-records (load w64 (address native-transfer)))
+                     (set-host-stack (load w64 (address native-transfer)))
                      (if (ne w64 (load w64 (add w64 (address native-transfer) (constant w64 8))) (constant w64 0))
                          (jump-address (load w64 (add w64 (address native-transfer) (constant w64 16))))
                          (interpret))))))
@@ -1380,7 +1442,8 @@
                                (pop stack))
                         (set index (sub w64 index (constant w64 1)))))
                 (call throw-to tag value)
-                (seq (set-host-stack (load w64 (address native-transfer)))
+                (seq (call drop-save-records (load w64 (address native-transfer)))
+                     (set-host-stack (load w64 (address native-transfer)))
                      (if (ne w64 (load w64 (add w64 (address native-transfer) (constant w64 8))) (constant w64 0))
                          (jump-address (load w64 (add w64 (address native-transfer) (constant w64 16))))
                          (interpret))))))
@@ -2711,6 +2774,9 @@
 ;;; return slot of a frame that a tail call replaces.
 (data native-levels :reserve 32776)
 (data native-transfer :reserve 32)
+;;; The head of the chain of save records of native code, or 0 (native back
+;;; end, draft 0, 5.2): the address of the newest record on the host stack.
+(data native-save-chain :reserve 8)
 
 ;;; The translation of instructions for native code: the program counter of an
 ;;; instruction stands for the address of its bytecode, and a trap calls the
@@ -2748,6 +2814,42 @@
                  (set pc (call code-bytes function))
                  (dispatch))
             (jump-address entry))))))
+
+;;; The allocation of native code (native back end, draft 0, 5.2 and 5.5).
+;;; Native code pushes the size in octets, a fixnum, and calls this entry when
+;;; its inline allocation fails its test of fit. The entry saves the registers
+;;; in a save record, allocates, which may collect, and replaces the size with
+;;; the address of the memory, filled with zeros and aligned to 16 octets, which
+;;; therefore reads as a fixnum; it then restores the registers, which the
+;;; collector may have updated, and returns.
+(entry native-allocate
+  :action
+  (seq (save-native-registers native-save-chain)
+       (let ((size (sar w64 (pop stack) (constant w64 1))))
+         (push stack (call allocate size)))
+       (restore-native-registers native-save-chain)
+       (host-return)))
+
+;;; A trap of native code (native back end, draft 0, 5.2). Native code pushes
+;;; the code of the trap, a fixnum, and its object, and calls this entry, which
+;;; saves the registers and calls the trap handler, global 0, with them, as
+;;; TRAP does for bytecode; the value of the handler replaces them. Without a
+;;; handler, the trap is fatal.
+(entry native-trap
+  :action
+  (seq (save-native-registers native-save-chain)
+       (let ((object (pop stack))
+             (code (pop stack))
+             (handler (load w64 (address globals))))
+         (if (ne w64 (and w64 handler (constant w64 15)) (constant w64 5))
+             (call fatal (sar w64 code (constant w64 1))))
+         (push stack handler)
+         (push stack code)
+         (push stack object)
+         (push stack (constant w64 4))
+         (call-entry native-call))
+       (restore-native-registers native-save-chain)
+       (host-return)))
 
 ;;; Installs again the native code that each code object between START and END,
 ;;; objects of the heap just loaded from an image, keeps in its fourth and
