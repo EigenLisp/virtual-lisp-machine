@@ -37,6 +37,8 @@ eigenlisp --dynamic-space-size 4GiB core.image
 
 **The host's limit wins.** However large the cap, the kernel cannot obtain more memory than the host grants it: on Linux, the limits of `ulimit` (`setrlimit`), of cgroups and of the policy of overcommitment; on Windows, the commit limit and the limits of a job object. When the host refuses memory, the dynamic space grows no further, and a program that needs more exhausts the heap there, before the cap. Without the option, no cap applies other than the host's limit. During a collection, the old and the new space are both in use, so the dynamic space may occupy up to twice the cap.
 
+The runtime option `--collect-every-allocation` makes every allocation collect the dynamic space first. It is for testing: it finds objects that the collector fails to keep or to update, such as those that compiled code holds where the collector does not look, at the cost of a run many times slower. Without it, allocation costs nothing more than before.
+
 When the heap is exhausted, the kernel writes `EigenLisp VLM: unhandled trap 9` on its standard error and exits with status 70; an invalid runtime option is reported in the same way with the trap 18.
 
 ## Building and Testing

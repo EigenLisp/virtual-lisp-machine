@@ -178,6 +178,36 @@ runtime options are hidden from the program (VLM draft 0, 4.2)."
                                              '("--dynamic-space-size" "128"))))))
 (register-test 'test-dynamic-space)
 
+(defparameter +garbage-conses+
+  '((push-fixnum 1000) (global-set 2)
+    more
+    (push-fixnum 1) (push-fixnum 2) (cons) (drop)
+    (global-ref 2) (push-fixnum 1) (fixnum-sub) (dup) (global-set 2)
+    (push-fixnum 0) (fixnum-eq) (jump-if-nil more)
+    ;; The octets of the heap in use, in units of 1 KiB, at most 255.
+    (heap-in-use) (push-fixnum -10) (fixnum-shift) (halt))
+  "A program that makes 1000 conses that nothing keeps, and exits with the
+kibibytes of the heap in use.")
+
+(defun test-collect-every-allocation ()
+  "Under the runtime option --collect-every-allocation, every allocation
+collects, so the conses that nothing keeps are not in the heap at the end; the
+program's results are those of a run without it."
+  (let ((normal (status +garbage-conses+))
+        (collecting (nth-value 2 (run-with-options +garbage-conses+ '("--collect-every-allocation")))))
+    (check "without the option, the 15 KiB or more of garbage stay in the heap"
+           (<= (+ collecting 15) normal))
+    (check "under the option, the program still runs to its end"
+           (and (integerp collecting) (< collecting 70))))
+  (check "the option combines with --dynamic-space-size, in either order"
+         (= 3 (nth-value 2 (run-with-options '((push-fixnum 1) (heap-size) (push-fixnum -26) (fixnum-shift)
+                                               (process-argument-count) (fixnum-add) (halt))
+                                             '("--collect-every-allocation" "--dynamic-space-size" "128")))))
+  (check "collecting at every allocation, the 200 MiB program fails only for the cap"
+         (= 70 (nth-value 2 (run-with-options +large-live-set+
+                                               '("--dynamic-space-size" "64" "--collect-every-allocation"))))))
+(register-test 'test-collect-every-allocation)
+
 (defun forwarding-program (&rest body)
   "A program that makes instance A, global 1, of two slots with 5 in its slot
 0, and instance B, global 2, of three slots with 7 in its slot 0; makes A

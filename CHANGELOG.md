@@ -2,6 +2,18 @@
 
 The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), by the rule of the [plan](https://github.com/EigenLisp/design-specification/blob/main/plan/02-decisions.md), decision 2.4, item 7: each merged pull request that changes the VLM gives it a new version. The versions up to 0.8.2 were assigned on 2026-12-29 by that rule, and may differ from those that `eigl-vlm.asd` stated at the time. Pull request #6, a comment only, gave no version.
 
+## [0.12.0] - 2026-12-31
+
+[#18](https://github.com/EigenLisp/virtual-lisp-machine/pull/18)
+
+### Added
+
+- The runtime option `--collect-every-allocation`, which makes every allocation collect the dynamic space first, for testing the collector and the code that compiled programs run (design-specification, native back end draft 0, section 8, item 2). It costs nothing on the path of an allocation that fits: after each collection under it, the limit of the heap is set to the end of the allocation that the collection made room for, so that the next allocation fails its test of fit and collects.
+
+### Changed
+
+- The routine `is-dynamic-space-option` is replaced by `is-option`, which compares an argument with the name of any runtime option.
+
 ## [0.11.0] - 2026-12-31
 
 [#17](https://github.com/EigenLisp/virtual-lisp-machine/pull/17)
@@ -130,6 +142,7 @@ The versions of the EigenLisp VLM. The format follows [Keep a Changelog 1.1.0](h
 
 - The VLM of the proof-of-concept pass: its description, from which the Metamachine generates the kernel for x86-64 Linux.
 
+[0.12.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/18
 [0.11.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/17
 [0.10.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/16
 [0.9.0]: https://github.com/EigenLisp/virtual-lisp-machine/pull/15
