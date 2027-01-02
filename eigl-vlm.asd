@@ -7,9 +7,9 @@
   :description "The EigenLisp Virtual Lisp Machine: its description, and the
 generation of its kernel by the EigenLisp Metamachine."
   :author "Claude (Anthropic)"
-  :maintainer "\"the Phoeron\" Colin J.E. Lupton <thephoeron@protonmail.com>"
+  :maintainer "\"the Phoeron\" Colin J.E. Lupton <thephoeron@me.com>"
   :license "MIT"
-  :version "0.14.1"
+  :version "0.16.0"
   :depends-on ("eigl-metamachine")
   :serial t
   :components ((:module "src"

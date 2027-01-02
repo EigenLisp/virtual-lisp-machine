@@ -930,3 +930,38 @@ from the image, and COPY-OCTETS copies a range of octets."
                          ;; The widetag of the first element, a code object.
                          (push-fixnum 1) (object-ref) (widetag-of) (halt))))))
 (register-test 'test-code-objects)
+
+(defun test-native-lowering-files ()
+  "The selector and the lowered actions that Core's build loads: each file is
+the same when written twice; loaded into a package of its own, the selector has
+patterns and the lowered actions cover every instruction, the arithmetic among
+those lowered and the jumps among those that are not."
+  (let* ((directory (merge-pathnames "eigl-vlm-test/" (uiop:temporary-directory)))
+         (package (or (find-package "EIGL-VLM-LOWERING-TEST")
+                      (make-package "EIGL-VLM-LOWERING-TEST" :use '("COMMON-LISP"))))
+         (files '()))
+    (ensure-directories-exist directory)
+    (dolist (name '("selector" "lowered-actions"))
+      (let ((first (merge-pathnames (format nil "~A.lisp" name) directory))
+            (second (merge-pathnames (format nil "~A-again.lisp" name) directory)))
+        (if (string= name "selector")
+            (progn (write-native-selector first :os *os*) (write-native-selector second :os *os*))
+            (progn (write-lowered-actions first :os *os*) (write-lowered-actions second :os *os*)))
+        (check (format nil "the ~A file is the same when written twice" name)
+               (string= (uiop:read-file-string first :external-format :utf-8)
+                        (uiop:read-file-string second :external-format :utf-8)))
+        (push first files)))
+    (let ((*package* package))
+      (dolist (file (reverse files)) (load file)))
+    (let ((patterns (symbol-value (find-symbol "*NATIVE-PATTERN-TABLE*" package)))
+          (actions (symbol-value (find-symbol "*NATIVE-LOWERED-ACTIONS*" package)))
+          (machine (vlm-machine :os *os*)))
+      (check "the selector has patterns" (plusp (hash-table-count patterns)))
+      (check "every instruction has a lowering or a reason"
+             (= (hash-table-count actions)
+                (length (eigl-metamachine:machine-instructions machine))))
+      (check "FIXNUM-ADD and FIXNUM-QUOTIENT are lowered"
+             (every (lambda (name) (not (eq (first (gethash name actions)) :not-lowered)))
+                    '(:fixnum-add :fixnum-quotient)))
+      (check "JUMP is not lowered" (eq (first (gethash :jump actions)) :not-lowered)))))
+(register-test 'test-native-lowering-files)

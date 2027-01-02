@@ -19,7 +19,8 @@ The proof of concept is complete (see [Decisions](https://github.com/EigenLisp/d
 9. a system interface for files, directories, time, the environment, processes and sockets, over an operating-system layer for Linux and for Windows;
 10. images, which save the heap and are loaded at start-up;
 11. native code: a code space outside the moving heap, the installation of native code made at run time, with relocations against the kernel's linkage table, and a call path on which native code and bytecode call each other, with proper tail calls between them (VLM draft 0, 5.4);
-12. the native code of each instruction, from which EigenLisp Core makes native code by copying and patching it (`write-native-table`, `translate-to-native`).
+12. the native code of each instruction, from which EigenLisp Core makes native code by copying and patching it (`write-native-table`, `translate-to-native`);
+13. for Core's native back end, the selector and encoders of the machine operations on x86-64, and the lowering of each instruction's action into machine operations, which the Metamachine generates from the descriptions (`write-native-selector`, `write-lowered-actions`).
 
 ## The Seed
 

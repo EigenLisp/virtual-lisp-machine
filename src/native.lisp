@@ -90,6 +90,27 @@ list of four integers for each, as INSTALL-CODE takes them."
                   do (push (list kind (+ start field) index (+ start end)) relocations)))))
       (values native (nreverse relocations)))))
 
+(defun write-native-selector (pathname &key (os :linux))
+  "Write to PATHNAME the native selector of the VLM on x86-64 under the
+operating system OS: the patterns of the machine operations of Core's native
+back end, the encoders of the instructions that they use, and the functions that
+fill and encode them (EIGL-METAMACHINE:WRITE-NATIVE-SELECTOR; design-specification,
+native back end draft 0, section 3.1). Core's build loads it in its boot."
+  (eigl-metamachine:write-native-selector
+   pathname (host-target os) (vlm-machine :os os)
+   (eigl-metamachine:read-instruction-set
+    (asdf:system-relative-pathname "eigl-metamachine" "targets/x86-64.description")))
+  pathname)
+
+(defun write-lowered-actions (pathname &key (os :linux))
+  "Write to PATHNAME the lowering of the action of each instruction of the VLM
+under the operating system OS into the machine operations of Core's native back
+end, or the reason it is not lowered (EIGL-METAMACHINE:WRITE-LOWERED-ACTIONS;
+design-specification, native back end draft 0, section 3.2). Core's build loads
+it in its boot, beside the selector."
+  (eigl-metamachine:write-lowered-actions pathname (vlm-machine :os os))
+  pathname)
+
 (defun write-native-table (pathname &key (os :linux))
   "Write to PATHNAME a form that sets *%NATIVE-TEMPLATES*, in the package of
 EigenLisp Core, to the native code of the instructions of the VLM under the
